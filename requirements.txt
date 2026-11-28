@@ -1,16 +1,18 @@
-# Python 3.12-compatible baseline for linux/amd64 and
-# linux/arm64.  ddddocr 1.5.6 declares Python <3.13 and pulls these runtime
-# dependencies; pinning them avoids an accidental NumPy 2/OpenCV change while
-# retaining the existing OCR behavior.
+# Python 3.12 baseline for the v2 Playwright + local OCR stack.
+# Keep NumPy 1.x because ddddocr 1.5.6 and its OpenCV path are used by
+# the Shanghai Gas login flow.  Build on the target architecture before use.
 requests==2.32.5
-selenium==4.34.2
 schedule==1.2.1
 Pillow==10.4.0
-undetected_chromedriver==3.5.5
-onnxruntime==1.26.0
 numpy==1.26.4
-python-dotenv~=1.0.1
-pytesseract~=0.3.13
-ddddocr==1.5.6
 opencv-python-headless==4.10.0.84
-setuptools>=69,<81
+onnxruntime==1.26.0
+ddddocr==1.5.6
+mysql-connector-python==9.4.0
+openai>=1.0.0,<2.0.0
+python-dotenv>=1.0.0,<2.0.0
+nest-asyncio>=1.6.0,<2.0.0
+# CloakBrowser is kept for local/non-Docker runs.  The migrated program
+# intentionally selects standard Playwright when PYTHON_IN_DOCKER is set.
+playwright>=1.40,<1.65
+cloakbrowser>=0.3.31,<0.8

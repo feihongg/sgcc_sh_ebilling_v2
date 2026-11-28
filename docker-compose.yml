@@ -1,26 +1,28 @@
-# Build the project image locally with Python 3.12.
-version: "3"
-
 services:
-  app:
-    env_file:
-      - .env
+  sgcc_sh_ebilling_v2:
     build:
       context: .
       dockerfile: Dockerfile
       args:
-        VERSION: python312
-    image: sgcc_sh_ebilling:python312
-    container_name: sgcc_shgas_veolia
-    networks:
-      - sgcc_network
-    environment:
-      - SET_CONTAINER_TIMEZONE=true
-      - CONTAINER_TIMEZONE=Asia/Shanghai
+        VERSION: v2
+    image: sgcc_sh_ebilling_v2:python312
+    container_name: sgcc_sh_ebilling_v2
     restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    environment:
+      PYTHON_IN_DOCKER: "1"
+      TZ: Asia/Shanghai
+    # Chromium can otherwise exhaust the default 64 MB /dev/shm under load.
+    shm_size: "1gb"
+    working_dir: /data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
-      - ./scripts:/app
-    command: python3 main.py
-
-networks:
-  sgcc_network:
+      # Deliberately different from the old service: do not point this at the
+      # old project's directory or database unless you have made a backup and
+      # intentionally completed a migration.
+      - type: bind
+        source: ./data
+        target: /data

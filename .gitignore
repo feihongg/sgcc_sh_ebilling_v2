@@ -1,9 +1,23 @@
 .env
 .env.*
 !.env.example
-__pycache__/
-*.py[cod]
-*.log
+!example.env
+
+# v2 的运行数据和可能包含页面内容的诊断文件
+/data/
+/errors/
 *.db
 *.sqlite
 *.sqlite3
+sgcc_cache.json
+sgcc_cookies.json
+debug_captcha_out/
+debug_captcha_opencv/
+screenshots/
+
+# Python / 本地环境
+__pycache__/
+*.py[cod]
+*.log
+.venv/
+venv/

@@ -1,4 +1,33 @@
-# Only the dependency list is needed to build the image. Runtime scripts are
-# mounted by Compose; private configuration and data must not enter the context.
-*
-!requirements.txt
+# Never send credentials, runtime data, or browser traces to the build daemon.
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.sqlite
+*.sqlite3
+sgcc_cookies.json
+sgcc_cache.json
+errors/
+debug_*
+screenshots/
+
+# Repository metadata and local tooling.
+.git/
+.github/
+.devcontainer/
+.vscode/
+.idea/
+work/
+tests/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Not needed by the runtime image.
+assets/
+docs/
+# V2 uses Playwright/LLM for the grid captcha; the legacy ONNX model is not
+# used by this image and stays out of the build context.
+scripts/captcha.onnx

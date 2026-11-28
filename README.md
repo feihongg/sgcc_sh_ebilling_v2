@@ -1,442 +1,179 @@
-**重要说明：**
-原作者仓库是 https://github.com/xudingjun3131/sgcc_shgas_veolia，是从 https://github.com/ARC-MX/sgcc_electricity_new.git 克隆进行的二次开发，原先只有国家电网的数据，没有上海燃气，浦东威立雅水费的数据，二开后增加了这些数据。
+# sgcc_sh_ebilling_v2
 
-由于两年没有更新，于是我从作者仓库克隆并使用 Codex 进行了三开，复刻版修复了上海燃气 `PD` 公司代码写死、多户号数据错位，以及 HA 中费用和用量对应错误的问题；也修正了 HA 请求格式和错误处理。当前版本已移除支付宝、微信打赏码和 README 中的展示，并新增[上海燃气专用运行说明](docs/SHANGHAI_GAS.md)。9 项模拟测试通过。
+这是一个与旧版独立运行的 v2 部署目录，目标是把国家电网、上海燃气和
+浦东威立雅的数据推送到 Home Assistant。它参考了
+[PR #2](https://github.com/xudingjun3131/sgcc_shgas_veolia/pull/2) 的
+Playwright、验证码和存储架构，但不修改原仓库，也不复用旧版容器、镜像或数据目录。
 
-### 最近更新（2026-11-28）
+## 重要说明
 
-- **Python 镜像升级：**默认 Dockerfile 和备用构建文件改用 Python 3.12，更新了 NumPy、Pillow、ONNX Runtime 等依赖；Compose 默认在本地构建 `sgcc_sh_ebilling:python312` 镜像。`.dockerignore` 排除 `.env` 和数据文件，避免将它们发送到构建上下文。
-- **本地计算燃气密码：**运行 `python3 tools/md5_password.py`（Windows 可用 `py .\tools\md5_password.py`），按提示输入密码，终端不会回显；脚本在本机计算接口要求的 MD5 值，不联网、不写入文件。MD5 仅用于兼容燃气接口。
-- **验证情况：**已在 ARM64 主机上成功构建 Python 3.12 镜像，完成依赖检查、项目模块导入、OCR 初始化及离线 Chromium/Selenium 启动测试；尚未使用该新镜像测试真实账号登录。
+原作者仓库是
+[xudingjun3131/sgcc_shgas_veolia](https://github.com/xudingjun3131/sgcc_shgas_veolia)，
+它从 [ARC-MX/sgcc_electricity_new](https://github.com/ARC-MX/sgcc_electricity_new)
+克隆并进行二次开发；原先只有国家电网数据，后续才加入上海燃气和浦东威立雅水费数据。
+本 v2 是在保留作者来源和 `LICENSE` 的前提下进行的独立复刻/三次开发。
 
-更新仓库不会自动替换正在运行的容器。需要使用新镜像时，在仓库目录执行 `docker compose build --pull`，然后执行 `docker compose up -d`；请先确认本地 `.env` 与挂载配置适用于该项目。
+本版本的目标修复包括：上海燃气 `PD` 公司代码写死、多户号结果错位、Home Assistant
+费用与用量对应错误、HA 请求格式和错误处理，以及 Python 3.9 镜像升级问题。实际
+登录依赖外部网站、验证码和账号状态；本次文档不宣称真实账号登录已经验证。请先在
+测试数据目录中完成构建和模块冒烟，再决定是否启用真实账号。
 
-### 上海供水接入
+仓库不包含真实用户数据、密码、令牌或 `.env`；原项目中的支付宝/微信打赏码、邀请码
+和相关展示内容也不复制到本 v2 文档。上海燃气密码请使用仓库内的本地工具计算，不要
+把密码提交给在线计算网站。
 
-上海供水集成以 Git 子模块引用[原作者项目](https://github.com/sunflyonbed/ha-sh-water)，需要初始化子模块并安装到 Home Assistant。操作步骤见[上海供水接入说明](tools/shanghai_water/README.md)。
+## 数据源和运行方式
 
-**注意** 有很多新手都在提交验证码不能识别的相关issue，特在此统一说明：国网每天有登录限制，每天只能登录有限的几次，超过限制验证码识别成功也不会登录成功。
-### Home Assistant展示效果， 不怎么会玩。
-<p align="center">
-<img src="assets/homeassistant.png"  width=1024 style="margin-right: 70px";/>
-</p>
+容器中使用标准 Playwright Chromium 完成国网页面操作，国网图片验证码会发送到你配置的
+OpenAI 兼容多模态 API，由 LLM 返回识别结果。API key 可能产生费用，图片/验证码也会
+离开本机发送给对应供应商；请自行阅读供应商的计费、数据留存和隐私政策。不同 provider
+的模型名称、接口地址和收费方式不同，本文不保证某个 provider 永远可用。
 
-### 新增grafana监控看板
-<p align="center">
-<img src="assets/grafana_dashboard.jpg"  width=1024 />
-</p>
-grafana模板文件 见[水费_电费_燃气-1730082076616.json](assets%2F%CB%AE%B7%D1_%B5%E7%B7%D1_%C8%BC%C6%F8-1730082076616.json)
-# ⚡️国家电网电力获取
+上海燃气接口仍使用本地 `ddddocr` 处理其图形验证码；这部分不是 LLM 识别。浦东威立雅
+使用其 HTTP 接口。三类数据分别失败时应由程序记录日志，不应把一个数据源的失败误报成
+所有数据源成功。
 
-[![Docker Image CI](https://github.com/ARC-MX/sgcc_electricity_new/actions/workflows/docker-image.yml/badge.svg)](https://github.com/ARC-MX/sgcc_electricity_new/actions/workflows/docker-image.yml)
-[![Image Size](https://img.shields.io/docker/image-size/arcw/sgcc_electricity)](https://hub.docker.com/r/arcw/sgcc_electricity)
-[![Docker Pull](https://img.shields.io/docker/pulls/arcw/sgcc_electricity?color=%2348BB78&logo=docker&label=pulls)](https://hub.docker.com/r/arcw/sgcc_electricity)
+上海燃气账单金额取自接口的账单金额字段，尚未实现对保险费等其他费用的自动识别和剔除；
+请与官方账单核对口径。
 
-<p align="center">
-<img src="assets/image-20230730135540291.png" alt="mini-graph-card" width="400">
-<img src="assets/image-20240514.jpg" alt="mini-graph-card" width="400">
-</p>
+Dockerfile 设置 `PYTHON_IN_DOCKER=1`，所以容器内明确使用标准 Playwright；虽然依赖中
+保留了 CloakBrowser，非 Docker 的本机运行路径才可能按脚本条件尝试它。不要在文档中把
+容器描述成已使用 CloakBrowser。
 
-本应用可以帮助你将国网的电费、用电量数据接入homeassistant，实现实时追踪家庭用电量情况；并且可以将每日用电量保存到数据库，历史有迹可循。具体提供两类数据：
+上海供水是独立的 Home Assistant 自定义集成，不由这个采集容器自动加载。仓库保留
+`integrations/ha-sh-water` 子模块和安装桥接说明，见
+[`tools/shanghai_water/README.md`](tools/shanghai_water/README.md)。它应单独安装到 HA
+配置目录，不能把采集容器的 `/data` 当作 HA 配置目录。
 
-1. 在homeassistant以实体显示：
+## 快速部署
 
-   | 实体entity_id                     | 说明                                                                  |
-   | --------------------------------- | --------------------------------------------------------------------- |
-   | sensor.last_electricity_usage     | 最近一天用电量，单位KWH、度。属性含present_date（查询电量代表的日期） |
-   | sensor.electricity_charge_balance | 预付费显示电费余额，反之显示上月应交电费，单位元                      |
-   | sensor.yearly_electricity_usage   | 今年总用电量，单位KWH、度。                                           |
-   | sensor.yearly_electricity_charge  | 今年总用电费用，单位元                                                |
-   | sensor.month_electricity_usage    | 最近一天用电量，单位KWH、度。属性含present_date（查询电量代表的日期） |
-   | sensor.month_electricity_charge   | 上月总用电费用，单位元     属性含present_date（查询电量代表的日期）   |
-
-
-   | 实体entity_id                       | 说明                        |
-   |-----------------------------------|---------------------------|
-   | sensor.last_pdwly_usage_total     | 本期产生水用量包含生活用水和污水 单位m³     |
-   | sensor.last_pdwly_usage_water     | 本期产生水用量生活用水 单位m³          |
-   | sensor.last_pdwly_usage_dirty     | 本期产生水用量污水 单位m³            |
-   | sensor.last_pdwly_charge_total    | 本期产生费用金额包含生活用水和污水 单位元     |
-   | sensor.last_pdwly_charge_water    | 本期产生费用金额生活用水 单位元        |   
-   | sensor.last_pdwly_charge_dirty    | 本期产生费用金额污水 单位元            |
-
-
-   | 实体entity_id                  | 说明             |
-   |------------------------------|----------------|
-   | sensor.shrq_charge_balance   | 本期燃气费金额 单位元    |
-   | sensor.last_shrq_usage       | 本期燃气用量 单位字或者m³ |
-   | sensor.yearly_shrq_usage     | 燃气年用量 单位字或者m³  |
-
-
-2. 可选，近三十天每日用电量数据（SQLite数据库）
-   数据库表名为 daily+userid ，在项目路径下有个homeassistant.db  的数据库文件就是；
-   可自行查询一些数据：
-
-<p align="left">
-<img src="assets/table.png" alt="mini-graph-card" width="400" >
-<img src="assets/pdwly.png" alt="mini-graph-card" width="1024">
-<img src="assets/shrq.png" alt="mini-graph-card" width="1024">
-</p>
-
-## 一、适用范围
-
-1. 国家电网电费数据。
-2. 燃气是上海燃气。
-3. 水费是上海浦东威立雅。
-
-## 二、安装
-
-### 1）注册国家电网账户
-
-首先要注册国家电网账户，绑定电表，并且可以手动查询电量
-
-注册网址：[https://www.95598.cn/osgweb/login](https://www.95598.cn/osgweb/login)
-
-### 2）docker镜像部署，速度快
-
-1. 安装docker和homeassistant，[Homeassistant极简安装法](https://github.com/renhaiidea/easy-homeassistant)。
-2. 克隆仓库
+下面命令在新目录中执行。请使用全新的 `./data`，不要把旧版目录直接挂载进来。
 
 ```bash
-git clone https://github.com/feihongg/sgcc_sh_ebilling.git
-cd sgcc_sh_ebilling
-```
-
-3. 创建环境变量文件
-
-```bash
+git clone https://github.com/feihongg/sgcc_sh_ebilling_v2.git
+cd sgcc_sh_ebilling_v2
+git submodule update --init --recursive
 cp example.env .env
-vim .env
+# 编辑 .env，填入真实配置；不要提交 .env
+mkdir -p data
+docker compose config
+docker compose build --pull
+docker compose up -d
+docker compose logs -f sgcc_sh_ebilling_v2
 ```
 
-参考以下文件编写.env文件。
-
-#### 本地计算上海燃气密码
-
-上海燃气接口要求的是原始密码的 UTF-8 MD5 摘要。当前入口会在
-`scripts/shgas_main.py` 中校验 `SHRQ_PASSWORD` 必须是 32 位十六进制值，
-再把该值传给上游 `scripts/data_fetcher.py` 的 `pwd` 字段；上游
-`xudingjun3131/sgcc_shgas_veolia` 的 `main` 分支提交
-`54fd8af1f6d653a69281bdbab3d99c0fab972e42` 采用同一请求流程，运行时不会再
-替你计算摘要。
-
-在仓库根目录直接运行本地脚本：
+PowerShell 可用：
 
 ```powershell
-py .\tools\md5_password.py
-# 如果 Windows 没有 py 启动器：
-python .\tools\md5_password.py
+Copy-Item .\example.env .\.env
+New-Item -ItemType Directory -Force .\data | Out-Null
+docker compose config
+docker compose build --pull
+docker compose up -d
+docker compose logs -f sgcc_sh_ebilling_v2
 ```
+
+Compose 只创建名为 `sgcc_sh_ebilling_v2` 的服务，不发布任何端口；它通过 HA 的 REST
+API 出站更新实体。因此 `HASS_URL` 不能填容器内的 `localhost`，应填写 HA 在局域网中
+可访问的地址，例如 `http://homeassistant.local:8123/`，并提供 HA 长期令牌。v2 使用
+`sgcc_sh_ebilling_v2:python312` 镜像和自己的 `./data:/data`，不会与旧版端口、容器或
+SQLite 文件冲突。
+
+## 配置要点
+
+`example.env` 是唯一的公开模板。至少需要填写：
+
+- `PHONE_NUMBER`、`PASSWORD`：国家电网账号；
+- `HASS_URL`、`HASS_TOKEN`：HA 地址和长期令牌；
+- `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`：支持图片输入的多模态模型；
+- 若启用上海燃气，填写 `SHRQ_PHONE_NUMBER` 和本地生成的 `SHRQ_PASSWORD`；
+- 若启用浦东威立雅，填写 JSON 列表形式的 `PDWLY_ID`。
+
+国家电网默认 `DATA_RETENTION_DAYS=7`。只有接口/账号确实支持 30 天查询时，才在 `.env`
+中改为 `30`；改值不会凭空补回接口没有提供的历史数据。默认 `DB_TYPE=sqlite` 时，
+国网、上海燃气和浦东威立雅都会使用 v2 的 `data/homeassistant.db`。如果设置
+`DB_TYPE=mysql`，只有国网的统一存储层使用 `MYSQL_*`；上海燃气和浦东威立雅仍通过
+`/data/DB_NAME` 使用 SQLite，这是当前代码的数据边界，并不是全部数据都写入 MySQL。
+因此无论选择哪种 `DB_TYPE` 都要保留独立的 `data/homeassistant.db`，并先在测试环境
+确认表结构；不要将旧版数据库未经备份直接复用。
+
+## 上海燃气密码（本地计算）
+
+仓库保留原项目已批准的本地工具 `tools/md5_password.py`。它从隐藏输入读取原始密码，
+只在本机计算接口要求的 MD5，不联网、不写文件、不接受命令行密码参数：
 
 ```bash
 python3 tools/md5_password.py
 ```
 
-脚本会通过隐藏输入提示读取密码，只在终端输出 MD5 摘要，不写文件、不联网、
-不接受命令行密码参数。复制输出的 32 位摘要到本机 `.env` 的
-`SHRQ_PASSWORD`，然后按正常流程启动容器。不要把明文密码粘贴到命令行、
-聊天记录或仓库文件中。上海供水集成的配置页面仍填写原始密码，不使用这里的
-MD5 值。
+Windows：
 
-```bash
-### 以下项都需要修改
-## 国网登录信息
-# 修改为自己的登录账号
-PHONE_NUMBER="xxx" 
-# 修改为自己的登录密码
-PASSWORD="xxxx"
-
-## 上海燃气数据
-SHRQ_PHONE_NUMBER=177xxxxxxxx
-# 上海燃气密码请使用仓库内 tools/md5_password.py 在本机计算（输入时不会回显）
-# Windows PowerShell: py .\tools\md5_password.py（若无 py，可用 python .\tools\md5_password.py）
-# Linux/macOS: python3 tools/md5_password.py
-# 将脚本输出的 32 位十六进制摘要手动填入 SHRQ_PASSWORD；不要把明文放进命令行或脚本
-SHRQ_PASSWORD=7basca5fb8aascas6easc9b2ed996d67   
-
-## 浦东威立雅账号ID，使用列表形式填写。一个就['xxxxxxxxx']
-PDWLY_ID=['xxxxxxxxx','yyyyyyyyy']
-
-## homeassistant配置
-# 改为你的localhost为你的homeassistant地址
-HASS_URL="http://localhost:8123/" 
-# homeassistant的长期令牌
-HASS_TOKEN="eyxxxxx"
-
-#### 以下可以保持不动
-## selenium运行参数
-# 任务开始时间，24小时制，例如"07:00"则为每天早上7点执行，第一次启动程序如果时间晚于早上7点则会立即执行一次，每隔12小时执行一次。
-JOB_START_TIME="07:00"
-
-## 其他默认参数
-# 浏览器默认等待时间，秒。
-DRIVER_IMPLICITY_WAIT_TIME=60
-# 登录重试次数
-RETRY_TIMES_LIMIT=5
-# 登录超时时间，秒
-LOGIN_EXPECTED_TIME=60
-RETRY_WAIT_TIME_OFFSET_UNIT=10
-
-
-## 日志级别
-# 例如“DUBUG”可以查看出错情况
-LOG_LEVEL="INFO"
-
-## 记录的天数, 仅支持填写 7 或 30
-# 国网原本可以记录 30 天,现在不开通智能缴费只能查询 7 天造成错误
-DATA_RETENTION_DAYS=7
-
-## 余额提醒
-# 是否缴费提醒
-RECHARGE_NOTIFY=Flase
-# 余额
-BALANCE=5.0
-# pushplus token 如果有多个就用","分隔，","之间不要有空格，单个就不要有","
-PUSHPLUS_TOKEN=xxxxxxx,xxxxxxx,xxxxxxx
+```powershell
+py .\tools\md5_password.py
 ```
 
-4. 运行
+把输出的 32 位小写摘要手动填入 `.env` 的 `SHRQ_PASSWORD`。MD5 在这里仅用于兼容燃气
+接口，不是新的密码存储方案；请继续保护原始密码和 `.env`。
 
-  使用仓库中的 Dockerfile 本地构建 Python 3.12 镜像。首次构建需要下载基础镜像和依赖。
+## Home Assistant 实体（预期命名）
+
+首次成功抓取后，在 HA 的“开发者工具 → 状态”中确认实际实体。多户号时，程序会为
+同类实体追加户号后缀；以日志和 HA 实际返回为准，不要仅凭模板猜测值。
+
+| 实体 | 语义 | 单位 |
+| --- | --- | --- |
+| `sensor.electricity_charge_balance_*` | 国网余额/应交金额 | CNY |
+| `sensor.last_electricity_usage_*` | 国网最近日用量 | kWh |
+| `sensor.month_electricity_usage_*` | 国网最近月用量 | kWh |
+| `sensor.yearly_electricity_usage_*` | 国网年度用量 | kWh |
+| `sensor.shrq_charge_balance`（多户号可能带后缀） | 上海燃气本期费用 | CNY |
+| `sensor.last_shrq_usage`（多户号可能带后缀） | 上海燃气本期用量 | m³ |
+| `sensor.yearly_shrq_usage`（多户号可能带后缀） | 上海燃气年度用量 | m³ |
+| `sensor.last_pdwly_usage_total` / `_water` / `_dirty` | 浦东威立雅本期总/生活水/污水用量 | m³ |
+| `sensor.last_pdwly_charge_total` / `_water` / `_dirty` | 浦东威立雅本期总/生活水/污水费用 | CNY |
+
+实体值来自第三方接口，账单月份、费用是否包含附加项目应以相应官方账单为准。新容器
+首次运行可能触发登录和验证码；不要因一次失败就连续重启或重复登录，以免触发网站
+风控。当前代码未提供可供外部访问的 Web UI，也不会自动生成 Grafana 仪表盘。
+
+## ARM64 和镜像验证边界
+
+基础镜像、Playwright 的 Debian 12/Chromium 路径和本项目锁定的 ONNX Runtime 依赖均
+有 ARM64 发布物，但本仓库提交不等于在你的 NAS/树莓派上已完成登录验证。首次部署请在
+目标主机执行：
 
 ```bash
-docker compose up -d --build
-```
-
-5. 更新容器及其代码
-
-```bash
-git pull --ff-only
 docker compose build --pull
-docker compose up -d
+docker compose run --rm sgcc_sh_ebilling_v2 \
+  python -c "import sys, numpy, onnxruntime, PIL, cv2, ddddocr, playwright; print(sys.version); print(numpy.__version__, onnxruntime.__version__, PIL.__version__, cv2.__version__)"
 ```
 
-6. 运行成功应该显示如下日志：
+检查通过后再执行 `up -d`。若使用 ARM64，仍需再做一次不带真实账号的 Chromium 启动
+冒烟；浏览器二进制、内存、供应商 API 和目标网站的实际行为必须在目标架构单独确认。
+本次准备没有宣称 ARM64 的真实登录已验证，也没有复制任何上游 GitHub Actions 或发布镜像。
 
-```bash
-2024-06-06 16:00:43  [INFO    ] ---- 程序开始，当前仓库版本为1.x.x，仓库地址为https://github.com/ARC-MX/sgcc_electricity_new.git
-2024-06-06 16:00:43  [INFO    ] ---- enable_database_storage为false，不会储存到数据库
-2024-06-06 16:00:43  [INFO    ] ---- 当前登录的用户名为: xxxxxx，homeassistant地址为http://192.168.1.xx:8123/,程序将在每天00:00执行
-2024-06-06 16:00:43  [INFO    ] ---- 此次为首次运行，等待时间(FIRST_SLEEP_TIME)为10秒，可在.env中设置
-2024-06-06 16:00:59  [INFO    ] ---- Webdriver initialized.
-2024-06-06 16:01:20  [INFO    ] ---- Click login button.
-2024-06-06 16:01:20  [INFO    ] ---- Get electricity canvas image successfully.
-2024-06-06 16:01:20  [INFO    ] ---- Image CaptCHA distance is xxx.
-2024-06-06 16:01:25  [INFO    ] ---- Login successfully on https://www.95598.cn/osgweb/login
-2024-06-06 16:01:33  [INFO    ] ---- 将获取1户数据，user_id: ['xxxxxxx']
-2024-06-06 16:01:42  [INFO    ] ---- Get electricity charge balance for xxxxxxx successfully, balance is xxx CNY.
-2024-06-06 16:01:51  [INFO    ] ---- Get year power usage for xxxxxxx successfully, usage is xxx kwh
-2024-06-06 16:01:51  [INFO    ] ---- Get year power charge for xxxxxxx successfully, yealrly charge is xxx CNY
-2024-06-06 16:01:55  [INFO    ] ---- Get month power charge for xxxxxxx successfully, 01 月 usage is xxx KWh, charge is xxx CNY.
-2024-06-06 16:01:55  [INFO    ] ---- Get month power charge for xxxxxxx successfully, 02 月 usage is xxx KWh, charge is xxx CNY.
-2024-06-06 16:01:55  [INFO    ] ---- Get month power charge for xxxxxxx successfully, 2024-03-01-2024-03-31 usage is xxx KWh, charge is xxx CNY.
-2024-06-06 16:01:55  [INFO    ] ---- Get month power charge for xxxxxxx successfully, 2024-04-01-2024-04-30 usage is xxx KWh, charge is xxx CNY.
-2024-06-06 16:01:59  [INFO    ] ---- Get daily power consumption for xxxxxxx successfully, , 2024-06-05 usage is xxx kwh.
-2024-06-06 16:02:07  [INFO    ] ---- Webdriver quit after fetching data successfully.
-2024-06-06 16:02:07  [INFO    ] ---- 浏览器已退出
-```
+## 故障排查
 
-## 四、配置与使用
+- `401` 或 `Connection refused`：检查 `HASS_URL` 是否从容器可达、端口是否正确，以及
+  HA 长期令牌是否仍有效；容器内不要填写 `localhost`。
+- LLM `401`、模型不支持图片或余额不足：检查 `LLM_BASE_URL`、模型名和供应商计费；
+  DeepSeek 纯文本模型不能替代视觉模型。验证码图片会发送到该 API，按供应商政策处理。
+- Chromium 启动失败：先用 `docker compose build --pull` 重建，确认磁盘/内存和
+  `/dev/shm`；Compose 已提供 1 GiB shm。不要用关闭 TLS 校验的 pip 镜像规避下载问题。
+- SQLite 无历史数据：即使 `DB_TYPE=mysql`，上海燃气/浦东威立雅仍依赖运行目录下的
+  `data/homeassistant.db`；确认该文件和容器日志，不要把旧版数据库直接覆盖 v2 数据。
+  国网 MySQL 的表则由 `MYSQL_*` 指向的数据库管理。`working_dir=/data` 与 `/data` 卷
+  用于保证本地 SQLite 路径落在持久化目录。
+- 上海燃气/威立雅失败而国网正常：分别检查对应账号、户号列表和上游接口；不要把空值
+  当作本期账单。真实账号、Cookie、验证码截图和日志不要上传 GitHub。
 
-### 1）**第一次运行需要创建并填写.env文件，按文件说明进行填写。**
+## 来源和许可
 
-### 2）（可选）修改实体
+- 原始项目：[xudingjun3131/sgcc_shgas_veolia](https://github.com/xudingjun3131/sgcc_shgas_veolia)。
+- 上游国家电网项目：[ARC-MX/sgcc_electricity_new](https://github.com/ARC-MX/sgcc_electricity_new)。
+- 新架构参考：[原项目 PR #2](https://github.com/xudingjun3131/sgcc_shgas_veolia/pull/2)。
+- 上海供水子模块：[sunflyonbed/ha-sh-water](https://github.com/sunflyonbed/ha-sh-water)。
 
-#### 填写homeassistant的配置文件
-
-由于采用REST API方式创建sensor，没有做实体注册，无法在webui里编辑。如果需要，你可以在configuration.yaml下增加如下配置后重启HA，这样你就可在webUI编辑对应的实体了，这样含有_entity后缀的实体就可以进行修改了。
-
-- 如果你有一个户号，参照以下配置：
-
-# Example configuration.yaml entry
-
-# 文件中只能有一个template
-
-```yml
-template:
-  - trigger:
-      - platform: event
-        event_type: state_changed
-        event_data:
-          entity_id: sensor.electricity_charge_balance
-    sensor:
-      - name: electricity_charge_balance_entity
-        unique_id: electricity_charge_balance_entity
-        state: "{{ states('sensor.electricity_charge_balance') }}"
-        state_class: total
-        unit_of_measurement: "CNY"
-        device_class: monetary
-
-  - trigger:
-      - platform: event
-        event_type: state_changed
-        event_data:
-          entity_id: sensor.last_electricity_usage
-    sensor:
-      - name: last_electricity_usage_entity
-        unique_id: last_electricity_usage_entity
-        state: "{{ states('sensor.last_electricity_usage') }}"
-        attributes:
-          present_date: "{{ state_attr('sensor.last_electricity_usage', 'present_date') }}"
-          last_updated: "{{ state_attr('sensor.last_electricity_usage', 'last_updated') }}"
-        state_class: total_increasing
-        unit_of_measurement: "kWh"
-        device_class: energy
-
-  - trigger:
-      - platform: event
-        event_type: state_changed
-        event_data:
-          entity_id: sensor.month_electricity_usage
-    sensor:
-      - name: month_electricity_usage_entity
-        unique_id: month_electricity_usage_entity
-        state: "{{ states('sensor.month_electricity_usage') }}"
-        attributes:
-          present_date: "{{ state_attr('sensor.month_electricity_usage', 'present_date') }}"
-          last_updated: "{{ state_attr('sensor.month_electricity_usage', 'month_updated') }}"
-        state_class: total_increasing
-        unit_of_measurement: "kWh"
-        device_class: energy
-
-  - trigger:
-      - platform: event
-        event_type: state_changed
-        event_data:
-          entity_id: sensor.month_electricity_charge
-    sensor:
-      - name: month_electricity_charge_entity
-        unique_id: month_electricity_charge_entity
-        state: "{{ states('sensor.month_electricity_charge') }}"
-        attributes:
-          present_date: "{{ state_attr('sensor.month_electricity_charge', 'present_date') }}"
-          last_updated: "{{ state_attr('sensor.month_electricity_charge', 'month_updated') }}"
-        state_class: total_increasing
-        unit_of_measurement: "CNY"
-        device_class: monetary
-
-  - trigger:
-      - platform: event
-        event_type: state_changed
-        event_data:
-          entity_id: sensor.yearly_electricity_usage
-    sensor:
-      - name: yearly_electricity_usage_entity
-        unique_id: yearly_electricity_usage_entity
-        state: "{{ states('sensor.yearly_electricity_usage') }}"
-        state_class: total_increasing
-        unit_of_measurement: "kWh"
-        device_class: energy
-
-  - trigger:
-      - platform: event
-        event_type: state_changed
-        event_data:
-          entity_id: sensor.yearly_electricity_charge
-    sensor:
-      - name: yearly_electricity_charge_entity
-        unique_id: yearly_electricity_charge_entity
-        state: "{{ states('sensor.yearly_electricity_charge') }}"
-        state_class: total_increasing
-        unit_of_measurement: "CNY"
-        device_class: monetary
-```
-
-如果你有多个户号，每个户号参照[configuration.yaml](template/configuration.yaml)配置。
-
-- **注：如果你有一个户号，在HA里就是以上实体名；****如果你有多个户号，实体名称还要加 “_户号”后缀，举例:sensor.last_electricity_usage_1234567890**
-
-❗️`<u>`**进行自定义操作之后，请使用带entity的实体。比如使用sensor.last_electricity_usage_entity_1234567890而不是sensor.last_electricity_usage_1234567890。**`</u>`
-
-### 3）（可选）ha内数据展示
-
-结合mini-graph-card](https://github.com/kalkih/mini-graph-card) 和[mushroom](https://github.com/piitaya/lovelace-mushroom)实现效果：
-
-<img src="assets/image-20230731111757106.png" alt="image-20230731111757106.png" style="zoom: 33%;" />
-
-```yaml
-type: custom:mini-graph-card
-entities:
-  - entity: sensor.last_electricity_usage_entity
-    name: 国网每日用电量
-    aggregate_func: first
-    show_state: true
-    show_points: true
-group_by: date
-hour24: true
-hours_to_show: 240
-```
-
-### 4）（可选）配合用电阶梯，实现实时电价。
-
-![image-20230729172257731](assets/image-20230729172257731.png)
-
-#### 具体操作：
-
-修改homeassistant.yml文件然后重启或重载配置文件，注意当前阶梯中的sensor.yearly_electricity_usage_entity要根据你的实际情况修改：
-
-```yaml
-# 文件中只能有一个sensor
-sensor:
-  # 实时电价
-  - platform: template #平台名称
-    sensors: #传感器列表
-      real_time_electricity_price: #实体名称：只能用小写，下划线
-        unique_id: "real_time_electricity_price" #UID（必须）
-        friendly_name:  '实时电价' #在前端显示的传感器昵称（可选)
-        unit_of_measurement: "CNY/kWh" #传感器数值的单位（可选）
-        icon_template: mdi:currency-jpy #默认图标
-        value_template: > #定义一个获取传感器状态的模板（必须）下面的6和22是指6点和22点，"1""2""3"是指阶梯123，6个价格分别是3个阶梯的峰谷价格
-          {% if now().strftime("%H")| int >= 6 and now().strftime("%H")|int < 22 and states("sensor.current_ladder")=="1" %}
-            0.617
-          {%elif now().strftime("%H")| int >= 6 and now().strftime("%H")|int < 22 and states("sensor.current_ladder")=="2" %}
-            0.677
-          {%elif now().strftime("%H")| int >= 6 and now().strftime("%H")|int < 22 and states("sensor.current_ladder")=="3" %}
-            0.977
-          {% elif states("sensor.current_ladder")=="1" %}
-            0.307
-          {% elif states("sensor.current_ladder")=="2" %}
-            0.337
-          {% elif states("sensor.current_ladder")=="3" %}
-            0.487
-          {% endif %}
-
-# 当前阶梯
-  - platform: template
-    sensors:
-      current_ladder:
-        unique_id: "current_ladder"
-        friendly_name:  '当前阶梯'
-        unit_of_measurement: "级"
-        icon_template: mdi:elevation-rise
-        value_template: > #这里是上海的三个阶梯数值，第2阶梯3120，第三阶梯4800
-          {% if states("sensor.yearly_electricity_usage_entity") | float <= 3120 %}
-          1
-          {% elif states("sensor.yearly_electricity_usage_entity") | float >3120 and states("sensor.yearly_electricity_usage_entity") | float <= 4800 %}
-          2
-          {% else %}
-          3
-          {% endif %}
-```
-
-可以在能源面板进行配置，对可以统计电量的设备实现分阶梯计算用电量。
-
-> tip：打开ha>仪表盘>能源>添加用电数据>实时电价实体-选择real_time_electricity_price。
-
-<img src="assets/image-20230731111953612.png" alt="image-20230731111953612.png" style="zoom: 33%;" />
-
-### 5）电量通知
-
-  更新电费余额不足提醒，在.env里设置提醒余额。目前我是用[pushplus](https://www.pushplus.plus/)的方案，注册pushplus然后，获取token，通知给谁就让谁注册并将token填到.env中
-
-## token获取方法参考[https://cloud.tencent.com/developer/article/2139538](https://cloud.tencent.com/developer/article/2139538)
-
-## 写在最后
-
-> 当前作者：[https://github.com/xudingjun3131/sgcc_shgas_veolia](https://github.com/xudingjun3131/sgcc_shgas_veolia)
-> 
-> 原作者：[https://github.com/ARC-MX/sgcc_electricity_new](https://github.com/ARC-MX/sgcc_electricity_new)
->
-> 更早原作者：[https://github.com/louisslee/sgcc_electricity](https://github.com/louisslee/sgcc_electricity)，原始[README_origin.md](归档/README_origin.md)。
-
-
+原项目的 Apache-2.0 `LICENSE` 必须随仓库保留；上海供水子模块继续按其上游仓库的
+许可和说明使用，不能把主项目许可证自动扩展到子模块代码。所有修改应保留原作者来源
+和许可证声明。

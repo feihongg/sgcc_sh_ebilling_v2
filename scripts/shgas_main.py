@@ -140,6 +140,18 @@ def _load_upstream() -> tuple[Any, Any, Any, Any]:
     return data_fetcher, sensor_updator, updater_module, const_module
 
 
+def _build_sensor_updator(sensor_updator: Any) -> Any:
+    """Construct either generation of the upstream HA updater.
+
+    The original fork accepted ``(HASS_URL, HASS_TOKEN)``. PR#2 moved both
+    values back to the environment and changed the constructor to no args.
+    """
+    params = inspect.signature(sensor_updator).parameters
+    if len(params) == 0:
+        return sensor_updator()
+    return sensor_updator(os.environ["HASS_URL"], os.environ["HASS_TOKEN"])
+
+
 def _get_requests() -> Any:
     try:
         return importlib.import_module("requests")
@@ -350,7 +362,18 @@ def _build_fetcher(data_fetcher: Any) -> Any:
     gas_password = os.environ["SHRQ_PASSWORD"]
     try:
         return data_fetcher("", "", gas_username, gas_password, "[]")
-    except Exception:
+    except Exception as exc:
+        # The legacy constructor eagerly initialized the national-grid ONNX
+        # model/browser.  Gas-only mode may skip only those known bootstrap
+        # failures; configuration/database errors must remain visible.
+        error_text = f"{type(exc).__name__}: {exc}".lower()
+        known_bootstrap_error = any(
+            marker in error_text
+            for marker in ("onnx", "chromium", "undetected", "captcha", "webdriver", "browser")
+        )
+        if not known_bootstrap_error:
+            raise
+        LOGGER.warning("已跳过国网专用初始化（异常类型：%s），仅使用上海燃气路径", type(exc).__name__)
         # 原构造函数无条件加载 captcha.onnx，并在 Linux 查询 chromium 版本；
         # 这些是国网路径的依赖，燃气 _get_shrq_data 并不使用。保留原类和
         # 原方法，只初始化它们实际读取的字段，以支持没有 uc/chromium 的 ARM64。
@@ -390,7 +413,7 @@ def main() -> int:
         data_fetcher, sensor_updator, updater_module, const_module = _load_upstream()
         _check_home_assistant()
         fetcher = _build_fetcher(data_fetcher)
-        updater = sensor_updator(os.environ["HASS_URL"], os.environ["HASS_TOKEN"])
+        updater = _build_sensor_updator(sensor_updator)
 
         once_only = os.getenv("SHGAS_RUN_ONCE", "false").strip().lower() == "true"
         updated = sync_once(fetcher, updater, updater_module, const_module)
@@ -424,3 +447,5 @@ def main() -> int:
 if __name__ == "__main__":
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s [%(levelname)s] %(message)s")
     raise SystemExit(main())
+
+

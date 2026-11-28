@@ -12,7 +12,6 @@ from pathlib import Path
 const_stub = types.ModuleType("const")
 const_stub.SUPERVISOR_URL = "http://supervisor/core"
 const_stub.API_PATH = "/api/states/"
-sys.modules["const"] = const_stub
 
 # The compact runtime used for the project does not bundle requests. A tiny
 # requests-compatible test double lets the tests exercise the updater's call
@@ -20,24 +19,29 @@ sys.modules["const"] = const_stub
 requests_stub = types.ModuleType("requests")
 requests_stub.post = Mock()
 requests_stub.HTTPError = type("HTTPError", (Exception,), {})
-sys.modules["requests"] = requests_stub
 
 module_path = Path(__file__).parents[1] / "scripts" / "sensor_updator.py"
 spec = importlib.util.spec_from_file_location("sensor_updator_under_test", module_path)
 sensor_updator = importlib.util.module_from_spec(spec)
 assert spec.loader is not None
-spec.loader.exec_module(sensor_updator)
+with patch.dict(sys.modules, {"const": const_stub, "requests": requests_stub}):
+    spec.loader.exec_module(sensor_updator)
 
 
 class SensorUpdatorRegressionTests(unittest.TestCase):
     def setUp(self):
-        self.updater = sensor_updator.SensorUpdator(
-            "http://ha.example.test/", "test-token"
-        )
+        self.env_patch = patch.dict(os.environ, {
+            "HASS_URL": "http://ha.example.test/",
+            "HASS_TOKEN": "test-token",
+            "PUSH_TYPE": "None",
+        })
+        self.env_patch.start()
+        self.updater = sensor_updator.SensorUpdator()
         os.environ.pop("HA_REQUEST_TIMEOUT", None)
 
     def tearDown(self):
         os.environ.pop("HA_REQUEST_TIMEOUT", None)
+        self.env_patch.stop()
 
     @patch.object(sensor_updator.requests, "post")
     def test_success_uses_json_content_type_and_timeout(self, post):
