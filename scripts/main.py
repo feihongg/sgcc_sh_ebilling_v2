@@ -67,78 +67,97 @@ def main():
 
 
 def run_task(data_fetcher: DataFetcher, sensor_updator: SensorUpdator):
-    try:
-        (
-            user_id_list,
-            month_usage_total_list,
-            month_usage_water_list,
-            month_usage_dirty_list,
-            month_charge_total_list,
-            month_charge_water_list,
-            month_charge_dirty_list,
-            month_list,
-        ) = data_fetcher.fetch_pdwly()
-        for i in range(0, len(user_id_list)):
-            profix = f"_{user_id_list[i]}" if len(user_id_list) > 1 else ""
-            if month_usage_total_list[i] is not None:
-                sensor_updator.update(PDWLY_MONTHLY_USAGE_TOTAL_SENSOR_NAME + profix, month_list[i], month_usage_total_list[i], USAGE_UNIT_CUBE, month=True)
-            if month_usage_water_list[i] is not None:
-                sensor_updator.update(PDWLY_MONTHLY_USAGE_WATER_SENSOR_NAME + profix, month_list[i], month_usage_water_list[i], USAGE_UNIT_CUBE, month=True)
-            if month_usage_dirty_list[i] is not None:
-                sensor_updator.update(PDWLY_MONTHLY_USAGE_DIRTY_SENSOR_NAME + profix, month_list[i], month_usage_dirty_list[i], USAGE_UNIT_CUBE, month=True)
-            if month_charge_total_list[i] is not None:
-                sensor_updator.update(PDWLY_MONTHLY_CHARGE_TOTAL_SENSOR_NAME + profix, month_list[i], month_charge_total_list[i], BALANCE_UNIT, month=True)
-            if month_charge_water_list[i] is not None:
-                sensor_updator.update(PDWLY_MONTHLY_CHARGE_WATER_SENSOR_NAME + profix, month_list[i], month_charge_water_list[i], BALANCE_UNIT, month=True)
-            if month_charge_dirty_list[i] is not None:
-                sensor_updator.update(PDWLY_MONTHLY_CHARGE_DIRTY_SENSOR_NAME + profix, month_list[i], month_charge_dirty_list[i], BALANCE_UNIT, month=True)
-
-        # fetch_shrq returns account ids, annual usage, monthly usage, monthly charge, bill month.
-        # Keep the charge and usage values aligned with their HA entities.
-        user_id_list, yearly_usage_list, month_usage_list, month_charge_list, month_list = data_fetcher.fetch_shrq()
-        for i in range(0, len(user_id_list)):
-            profix = f"_{user_id_list[i]}" if len(user_id_list) > 1 else ""
-            if month_charge_list[i] is not None:
-                sensor_updator.update(SHRQ_BALANCE_SENSOR_NAME + profix, None, month_charge_list[i], BALANCE_UNIT)
-            if month_usage_list[i] is not None:
-                sensor_updator.update(SHRQ_MONTHLY_USAGE_SENSOR_NAME + profix, month_list[i], month_usage_list[i], USAGE_UNIT_CUBE, month=True)
-            if yearly_usage_list[i] is not None:
-                sensor_updator.update(SHRQ_YEARLY_USAGE_SENSOR_NAME + profix, None, yearly_usage_list[i], USAGE_UNIT_CUBE)
-
-        (
-            user_id_list,
-            balance_list,
-            last_daily_date_list,
-            last_daily_usage_list,
-            yearly_charge_list,
-            yearly_usage_list,
-            month_list,
-            month_usage_list,
-            month_charge_list,
-        ) = data_fetcher.fetch()
-        for i in range(0, len(user_id_list)):
-            profix = f"_{user_id_list[i]}" if len(user_id_list) > 1 else ""
-            if balance_list[i] is not None:
-                sensor_updator.update(BALANCE_SENSOR_NAME + profix, None, balance_list[i], BALANCE_UNIT)
-                if balance_list[i] < BALANCE and RECHARGE_NOTIFY:
-                    for token in PUSHPLUS_TOKEN:
-                        title = "电费余额不足提醒"
-                        content = f"您用户号{user_id_list[i]}的当前电费余额为：{balance_list[i]}元，请及时充值。"
-                        requests.get("http://www.pushplus.plus/send?token=" + token + "&title=" + title + "&content=" + content)
-            if last_daily_usage_list[i] is not None:
-                sensor_updator.update(DAILY_USAGE_SENSOR_NAME + profix, last_daily_date_list[i], last_daily_usage_list[i], USAGE_UNIT)
-            if yearly_usage_list[i] is not None:
-                sensor_updator.update(YEARLY_USAGE_SENSOR_NAME + profix, None, yearly_usage_list[i], USAGE_UNIT)
-            if yearly_charge_list[i] is not None:
-                sensor_updator.update(YEARLY_CHARGE_SENSOR_NAME + profix, None, yearly_charge_list[i], BALANCE_UNIT)
-            if month_charge_list[i] is not None:
-                sensor_updator.update(MONTH_CHARGE_SENSOR_NAME + profix, month_list[i], month_charge_list[i], BALANCE_UNIT, month=True)
-            if month_usage_list[i] is not None:
-                sensor_updator.update(MONTH_USAGE_SENSOR_NAME + profix, month_list[i], month_usage_list[i], USAGE_UNIT, month=True)
+    # The three sources are independent: a failure in one must not skip the others.
+    failed = []
+    for name, refresh in (
+        ("veolia water", _refresh_pdwly),
+        ("shanghai gas", _refresh_shrq),
+        ("state grid electricity", _refresh_sgcc),
+    ):
+        try:
+            refresh(data_fetcher, sensor_updator)
+        except Exception as e:
+            failed.append(name)
+            logging.error(f"state-refresh task failed for {name}, reason is {e}")
+            traceback.print_exc()
+    if failed:
+        logging.error(f"state-refresh task finished with failed sources: {', '.join(failed)}")
+    else:
         logging.info("state-refresh task run successfully!")
-    except Exception as e:
-        logging.error(f"state-refresh task failed, reason is {e}")
-        traceback.print_exc()
+
+
+def _refresh_pdwly(data_fetcher: DataFetcher, sensor_updator: SensorUpdator):
+    (
+        user_id_list,
+        month_usage_total_list,
+        month_usage_water_list,
+        month_usage_dirty_list,
+        month_charge_total_list,
+        month_charge_water_list,
+        month_charge_dirty_list,
+        month_list,
+    ) = data_fetcher.fetch_pdwly()
+    for i in range(0, len(user_id_list)):
+        profix = f"_{user_id_list[i]}" if len(user_id_list) > 1 else ""
+        if month_usage_total_list[i] is not None:
+            sensor_updator.update(PDWLY_MONTHLY_USAGE_TOTAL_SENSOR_NAME + profix, month_list[i], month_usage_total_list[i], USAGE_UNIT_CUBE, month=True)
+        if month_usage_water_list[i] is not None:
+            sensor_updator.update(PDWLY_MONTHLY_USAGE_WATER_SENSOR_NAME + profix, month_list[i], month_usage_water_list[i], USAGE_UNIT_CUBE, month=True)
+        if month_usage_dirty_list[i] is not None:
+            sensor_updator.update(PDWLY_MONTHLY_USAGE_DIRTY_SENSOR_NAME + profix, month_list[i], month_usage_dirty_list[i], USAGE_UNIT_CUBE, month=True)
+        if month_charge_total_list[i] is not None:
+            sensor_updator.update(PDWLY_MONTHLY_CHARGE_TOTAL_SENSOR_NAME + profix, month_list[i], month_charge_total_list[i], BALANCE_UNIT, month=True)
+        if month_charge_water_list[i] is not None:
+            sensor_updator.update(PDWLY_MONTHLY_CHARGE_WATER_SENSOR_NAME + profix, month_list[i], month_charge_water_list[i], BALANCE_UNIT, month=True)
+        if month_charge_dirty_list[i] is not None:
+            sensor_updator.update(PDWLY_MONTHLY_CHARGE_DIRTY_SENSOR_NAME + profix, month_list[i], month_charge_dirty_list[i], BALANCE_UNIT, month=True)
+
+
+def _refresh_shrq(data_fetcher: DataFetcher, sensor_updator: SensorUpdator):
+    # fetch_shrq returns account ids, annual usage, monthly usage, monthly charge, bill month.
+    # Keep the charge and usage values aligned with their HA entities.
+    user_id_list, yearly_usage_list, month_usage_list, month_charge_list, month_list = data_fetcher.fetch_shrq()
+    for i in range(0, len(user_id_list)):
+        profix = f"_{user_id_list[i]}" if len(user_id_list) > 1 else ""
+        if month_charge_list[i] is not None:
+            sensor_updator.update(SHRQ_BALANCE_SENSOR_NAME + profix, None, month_charge_list[i], BALANCE_UNIT)
+        if month_usage_list[i] is not None:
+            sensor_updator.update(SHRQ_MONTHLY_USAGE_SENSOR_NAME + profix, month_list[i], month_usage_list[i], USAGE_UNIT_CUBE, month=True)
+        if yearly_usage_list[i] is not None:
+            sensor_updator.update(SHRQ_YEARLY_USAGE_SENSOR_NAME + profix, None, yearly_usage_list[i], USAGE_UNIT_CUBE)
+
+
+def _refresh_sgcc(data_fetcher: DataFetcher, sensor_updator: SensorUpdator):
+    (
+        user_id_list,
+        balance_list,
+        last_daily_date_list,
+        last_daily_usage_list,
+        yearly_charge_list,
+        yearly_usage_list,
+        month_list,
+        month_usage_list,
+        month_charge_list,
+    ) = data_fetcher.fetch()
+    for i in range(0, len(user_id_list)):
+        profix = f"_{user_id_list[i]}" if len(user_id_list) > 1 else ""
+        if balance_list[i] is not None:
+            sensor_updator.update(BALANCE_SENSOR_NAME + profix, None, balance_list[i], BALANCE_UNIT)
+            if balance_list[i] < BALANCE and RECHARGE_NOTIFY:
+                for token in PUSHPLUS_TOKEN:
+                    title = "电费余额不足提醒"
+                    content = f"您用户号{user_id_list[i]}的当前电费余额为：{balance_list[i]}元，请及时充值。"
+                    requests.get("https://www.pushplus.plus/send?token=" + token + "&title=" + title + "&content=" + content)
+        if last_daily_usage_list[i] is not None:
+            sensor_updator.update(DAILY_USAGE_SENSOR_NAME + profix, last_daily_date_list[i], last_daily_usage_list[i], USAGE_UNIT)
+        if yearly_usage_list[i] is not None:
+            sensor_updator.update(YEARLY_USAGE_SENSOR_NAME + profix, None, yearly_usage_list[i], USAGE_UNIT)
+        if yearly_charge_list[i] is not None:
+            sensor_updator.update(YEARLY_CHARGE_SENSOR_NAME + profix, None, yearly_charge_list[i], BALANCE_UNIT)
+        if month_charge_list[i] is not None:
+            sensor_updator.update(MONTH_CHARGE_SENSOR_NAME + profix, month_list[i], month_charge_list[i], BALANCE_UNIT, month=True)
+        if month_usage_list[i] is not None:
+            sensor_updator.update(MONTH_USAGE_SENSOR_NAME + profix, month_list[i], month_usage_list[i], USAGE_UNIT, month=True)
 
 
 def logger_init(level: str):
