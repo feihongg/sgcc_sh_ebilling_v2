@@ -30,7 +30,7 @@ v2 独立的 SQLite 文件，不能声称三类数据都会写入 MySQL。
 
 1. 复制 `example.env` 为 `.env`，填入国网账号、HA 地址/令牌和视觉模型 API key。
 2. 若启用上海燃气，先在主机运行 `tools/md5_password.py`，再填写 `SHRQ_PASSWORD`。
-3. 若启用浦东威立雅，使用 JSON 列表填写 `PDWLY_ID`，例如 `['123456']`。
+3. 若启用浦东威立雅，使用 JSON 列表填写 `PDWLY_ID`，例如 `["123456"]`。
 4. 确认 `HASS_URL` 从 Docker 网络可达；`localhost` 指向容器本身。
 5. 使用新的 `./data` 目录。不要直接挂载旧服务的数据库；迁移前先备份并人工确认。
 6. 先执行配置解析、镜像构建和 Python/Chromium 冒烟，再执行 `up -d`。
