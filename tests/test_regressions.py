@@ -7,8 +7,10 @@ utility providers, load credentials, or launch a browser.
 from __future__ import annotations
 
 import ast
+import hashlib
 import inspect
 import logging
+import math
 import os
 import sqlite3
 import sys
@@ -31,6 +33,8 @@ def _load_helpers():
     names = (
         "_build_shrq_bill_query",
         "_write_shrq_bill_slot",
+        "_optional_bill_number",
+        "_safe_bill_money",
         "_write_pdwly_bill_slot",
         "_parse_pdwly_ids",
         "_safe_table_name",
@@ -44,6 +48,8 @@ def _load_helpers():
         "json": __import__("json"),
         "ast": ast,
         "re": __import__("re"),
+        "hashlib": hashlib,
+        "math": math,
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(FETCHER_SOURCE), "exec"), namespace)
     return tuple(namespace[name] for name in names)
@@ -55,6 +61,8 @@ class GasQueryTests(unittest.TestCase):
         (
             build_query,
             write_slot,
+            _optional_bill_number,
+            _safe_bill_money,
             write_water_slot,
             parse_ids,
             safe_table_name,
@@ -65,12 +73,13 @@ class GasQueryTests(unittest.TestCase):
         cls.parse_ids = staticmethod(parse_ids)
         cls.safe_table_name = staticmethod(safe_table_name)
 
-    def test_company_code_is_account_specific_with_pd_fallback(self):
+    def test_company_code_is_account_specific_and_missing_is_rejected(self):
         self.assertEqual(
             self.build_query({"accountId": "acct-a", "companyCode": "SH"}, timestamp=123),
             {"customerId": "acct-a", "companyCode": "SH", "origin": "PC", "timestamp": 123},
         )
-        self.assertEqual(self.build_query({"accountId": "acct-b"}, timestamp=123)["companyCode"], "PD")
+        with self.assertRaisesRegex(ValueError, "companyCode"):
+            self.build_query({"accountId": "acct-b"}, timestamp=123)
 
     def test_failed_first_account_keeps_second_account_slot(self):
         yearly = [None, None]
@@ -108,7 +117,11 @@ class GasQueryTests(unittest.TestCase):
         self.assertEqual([slot[1] for slot in slots], [value[0] for value in values])
 
     def test_table_name_is_sanitized(self):
-        self.assertEqual(self.safe_table_name("shrq_bill", "acct-1/2"), "shrq_billacct_1_2")
+        name = self.safe_table_name("shrq_bill", "acct-1/2")
+        expected_hash = hashlib.sha256("acct-1/2".encode("utf-8")).hexdigest()[:10]
+        self.assertEqual(name, f"shrq_billacct_1_2_{expected_hash}")
+        self.assertNotEqual(name, self.safe_table_name("shrq_bill", "acct_1_2"))
+        self.assertEqual(self.safe_table_name("shrq_bill", "123_456"), "shrq_bill123_456")
 
 
 class HAMappingTests(unittest.TestCase):

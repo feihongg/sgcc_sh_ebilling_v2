@@ -106,8 +106,8 @@ def solve_captcha_in_browser(page: Page,
 
         # Call LLM solver
         coords = solver.solve(ref_url, main_url, main_size[0], main_size[1])
-        if not coords or len(coords) < 2:
-            logger.warning(f"LLM returned only {len(coords)} coords, refreshing...")
+        if not coords or len(coords) != 3:
+            logger.warning("LLM did not return three coordinates; refreshing captcha")
             _refresh_captcha(page, selectors)
             time.sleep(1)
             continue

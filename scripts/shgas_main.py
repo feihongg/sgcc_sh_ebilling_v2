@@ -12,6 +12,7 @@ HTTP 状态码，并临时修正上游的 ``application-json`` Content-Type 拼�
 from __future__ import annotations
 
 import importlib
+import hashlib
 import inspect
 import logging
 import os
@@ -39,7 +40,7 @@ DEFAULTS = {
     "HA_REQUEST_TIMEOUT": "15",
 }
 
-REQUIRED_ENV = ("SHRQ_PHONE_NUMBER", "SHRQ_PASSWORD", "HASS_URL", "HASS_TOKEN", "DB_NAME")
+REQUIRED_ENV = ("SHRQ_PHONE_NUMBER", "SHRQ_PASSWORD", "HASS_URL", "DB_NAME")
 
 
 class ConfigurationError(ValueError):
@@ -65,8 +66,21 @@ def _set_safe_defaults() -> None:
         os.environ.setdefault(key, value)
 
 
+def _uses_supervisor_api() -> bool:
+    """Whether HA's internal Supervisor endpoint should supply the token."""
+    parsed = urlparse(os.getenv("HASS_URL", "").strip())
+    return (parsed.hostname or "").lower() == "supervisor"
+
+
+def _ha_token() -> str:
+    name = "SUPERVISOR_TOKEN" if _uses_supervisor_api() else "HASS_TOKEN"
+    return os.getenv(name, "").strip()
+
+
 def _validate_config() -> None:
     missing = [key for key in REQUIRED_ENV if not os.getenv(key, "").strip()]
+    if not _ha_token():
+        missing.append("SUPERVISOR_TOKEN" if _uses_supervisor_api() else "HASS_TOKEN")
     if missing:
         # 只列变量名，绝不回显手机号、密码、令牌或数据库值。
         raise ConfigurationError("缺少必要配置: " + ", ".join(missing))
@@ -149,7 +163,10 @@ def _build_sensor_updator(sensor_updator: Any) -> Any:
     params = inspect.signature(sensor_updator).parameters
     if len(params) == 0:
         return sensor_updator()
-    return sensor_updator(os.environ["HASS_URL"], os.environ["HASS_TOKEN"])
+    hass_url = os.environ["HASS_URL"]
+    host = hass_url.split("://", 1)[-1].split("/", 1)[0].lower()
+    token = os.getenv("SUPERVISOR_TOKEN", "") if host == "supervisor" else os.getenv("HASS_TOKEN", "")
+    return sensor_updator(hass_url, token)
 
 
 def _get_requests() -> Any:
@@ -199,7 +216,7 @@ def _check_home_assistant() -> None:
 
     requests = _get_requests()
     base_url = os.environ["HASS_URL"].rstrip("/")
-    headers = {"Authorization": "Bearer " + os.environ["HASS_TOKEN"]}
+    headers = {"Authorization": "Bearer " + _ha_token()}
     try:
         response = requests.get(
             base_url + "/api/config",
@@ -291,6 +308,37 @@ def _account_id(account: Any, index: int) -> str:
     return text or str(index + 1)
 
 
+def _account_suffixes(accounts: Sequence[Any]) -> list[str]:
+    """Preserve suffixes and hash sanitization collisions independent of order."""
+    values = list(accounts or [])
+    multiple = len(values) > 1
+    identities: dict[str, int] = {}
+    raw_values: list[str] = []
+    for index, account in enumerate(values):
+        if isinstance(account, Mapping):
+            value = account.get("accountId") or account.get("customerId") or account.get("userId")
+        else:
+            value = account
+        identity = str(value).strip() if value is not None else ""
+        raw_values.append(identity or str(index + 1))
+        if identity:
+            if identity in identities:
+                raise ValueError("同一数据源返回了重复户号，已停止写入以避免实体互相覆盖")
+            identities[identity] = index
+
+    suffixes = ["_" + _account_id(account, index) if multiple else ""
+                for index, account in enumerate(values)]
+    positions: dict[str, list[int]] = {}
+    for index, suffix in enumerate(suffixes):
+        positions.setdefault(suffix.casefold(), []).append(index)
+    for indexes in positions.values():
+        if len(indexes) > 1:
+            for index in indexes:
+                digest = hashlib.sha256(raw_values[index].encode("utf-8")).hexdigest()[:8]
+                suffixes[index] = f"{suffixes[index]}_{digest}"
+    return suffixes
+
+
 def sync_once(fetcher: Any, updater: Any, updater_module: Any, const_module: Any) -> int:
     """执行一次燃气查询并写入 HA，返回成功更新的实体数量。"""
 
@@ -309,9 +357,9 @@ def sync_once(fetcher: Any, updater: Any, updater_module: Any, const_module: Any
     usage_unit = getattr(const_module, "USAGE_UNIT_CUBE", "m³")
 
     updated = 0
-    multiple_accounts = len(account_list) > 1
+    suffixes = _account_suffixes(account_list)
     for index, account in enumerate(account_list):
-        suffix = "_" + _account_id(account, index) if multiple_accounts else ""
+        suffix = suffixes[index]
         charge = _as_number(_at(month_charge_list, index))
         usage = _as_number(_at(month_usage_list, index))
         yearly_usage = _as_number(_at(yearly_usage_list, index))
@@ -391,6 +439,10 @@ def _build_fetcher(data_fetcher: Any) -> Any:
         fetcher.RETRY_WAIT_TIME_OFFSET_UNIT = int(os.environ["RETRY_WAIT_TIME_OFFSET_UNIT"])
         fetcher.DRIVER_IMPLICITY_WAIT_TIME = int(os.environ["DRIVER_IMPLICITY_WAIT_TIME"])
         fetcher.LOGIN_EXPECTED_TIME = int(os.environ["LOGIN_EXPECTED_TIME"])
+        try:
+            fetcher.REQUEST_TIMEOUT = max(1, int(os.getenv("REQUEST_TIMEOUT", "30")))
+        except (TypeError, ValueError):
+            fetcher.REQUEST_TIMEOUT = 30
         fetcher.enable_database_storage = False
         fetcher.header = {
             "Accept": "application/json, text/plain, */*",
@@ -403,6 +455,15 @@ def _build_fetcher(data_fetcher: Any) -> Any:
         }
         LOGGER.info("已跳过国网专用 DataFetcher 初始化，仅使用上海燃气路径")
         return fetcher
+
+
+def _scheduled_sync(fetcher: Any, updater: Any, updater_module: Any, const_module: Any) -> None:
+    """A failed job must return normally so schedule can plan its next run."""
+    try:
+        updated = sync_once(fetcher, updater, updater_module, const_module)
+        LOGGER.info("上海燃气同步完成，更新 %d 个实体", updated)
+    except Exception as exc:
+        LOGGER.error("本次上海燃气定时同步失败：%s；将等待下次执行", type(exc).__name__)
 
 
 def main() -> int:
@@ -424,8 +485,8 @@ def main() -> int:
         schedule = importlib.import_module("schedule")
         start_time = os.environ["JOB_START_TIME"]
         next_time = (datetime.strptime(start_time, "%H:%M") + timedelta(hours=12)).strftime("%H:%M")
-        schedule.every().day.at(start_time).do(sync_once, fetcher, updater, updater_module, const_module)
-        schedule.every().day.at(next_time).do(sync_once, fetcher, updater, updater_module, const_module)
+        schedule.every().day.at(start_time).do(_scheduled_sync, fetcher, updater, updater_module, const_module)
+        schedule.every().day.at(next_time).do(_scheduled_sync, fetcher, updater, updater_module, const_module)
         while True:
             schedule.run_pending()
             # Keep the loop dependency-free and responsive to schedule changes.

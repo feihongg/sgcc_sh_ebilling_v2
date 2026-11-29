@@ -8,13 +8,14 @@ import schedule
 import json
 import random
 import re
+import hashlib
 import traceback
 from error_watcher import ErrorWatcher
 from sensor_updator import SensorUpdator
 
 from datetime import datetime,timedelta
 from const import *
-from data_fetcher import DataFetcher
+from data_fetcher import DataFetcher, GridEntitySuffixCollisionError
 
 
 def _entity_suffix(account, multiple: bool, index: int = 0) -> str:
@@ -25,6 +26,46 @@ def _entity_suffix(account, multiple: bool, index: int = 0) -> str:
         account = account.get("accountId") or account.get("customerId") or account.get("userId")
     text = re.sub(r"[^A-Za-z0-9_]+", "_", str(account or index + 1)).strip("_")
     return "_" + (text or str(index + 1))
+
+
+def _entity_suffixes(accounts):
+    """Build account suffixes and disambiguate only actual collisions.
+
+    Existing deployments keep their established suffix when account IDs are
+    unique.  If sanitization would make two different IDs identical, append a
+    stable hash of the original ID so response ordering cannot swap entities.
+    """
+    values = list(accounts or [])
+    multiple = len(values) > 1
+    suffixes = [_entity_suffix(account, multiple, index) for index, account in enumerate(values)]
+    positions = {}
+    identities = {}
+    for index, account in enumerate(values):
+        if isinstance(account, dict):
+            value = account.get("accountId") or account.get("customerId") or account.get("userId")
+        else:
+            value = account
+        identity = str(value).strip() if value is not None else ""
+        if identity:
+            if identity in identities:
+                raise ValueError("同一数据源返回了重复户号，已停止写入以避免实体互相覆盖")
+            identities[identity] = index
+    for index, suffix in enumerate(suffixes):
+        # Home Assistant entity IDs are case-insensitive/lower-cased.  Fold
+        # case here so ``ABC`` and ``abc`` cannot silently target one entity.
+        positions.setdefault(suffix.casefold(), []).append(index)
+    for indexes in positions.values():
+        if len(indexes) > 1:
+            for index in indexes:
+                account = values[index]
+                if isinstance(account, dict):
+                    value = account.get("accountId") or account.get("customerId") or account.get("userId")
+                else:
+                    value = account
+                identity = str(value).strip() if value is not None else str(index + 1)
+                digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:8]
+                suffixes[index] = f"{suffixes[index]}_{digest}"
+    return suffixes
 
 def main():
     global RETRY_TIMES_LIMIT
@@ -80,7 +121,7 @@ def main():
     # 生成随机延迟时间（-10分钟到+10分钟）
     random_delay_minutes = random.randint(-10, 10)
     parsed_time = datetime.strptime(JOB_START_TIME, "%H:%M") + timedelta(minutes=random_delay_minutes)
-    logging.info(f"国网登录用户名已隐藏，Home Assistant 地址为 {HASS_URL}，程序将每天在 {parsed_time.strftime('%H:%M')} 执行。")
+    logging.info(f"国网登录用户名和 Home Assistant 地址已隐藏，程序将每天在 {parsed_time.strftime('%H:%M')} 执行。")
 
     # 添加随机延迟
     next_run_time = parsed_time + timedelta(hours=12)
@@ -100,6 +141,9 @@ def main():
         run_task(fetcher, updator)
     else:
         logging.info("已从缓存恢复数据，跳过启动时抓取以保护账号。")
+        # The grid cache does not contain gas/water values.  Refresh those
+        # optional providers without logging in to the State Grid again.
+        run_auxiliary_sources(fetcher, updator)
 
     while True:
         schedule.run_pending()
@@ -110,14 +154,34 @@ def republish_or_fetch(updator: SensorUpdator, fetcher: DataFetcher):
     if not updator.republish():
         logging.info("缓存数据已过期或不存在，正在从国家电网获取数据...")
         run_task(fetcher, updator)
+    else:
+        # This timer exists to restore the grid cache after an HA restart.
+        # Gas/water are refreshed by the twice-daily job (and once at startup
+        # after cache recovery); do not log in to those providers every cache
+        # republish interval.
+        logging.debug("国网缓存有效，仅重新发布缓存数据；跳过燃气和水费登录")
 
 
-def run_task(data_fetcher: DataFetcher, sensor_updator: SensorUpdator):
+def _fetch_configured_gas(data_fetcher):
+    username = (data_fetcher.shrq_username or "").strip()
+    password = (data_fetcher.shrq_password or "").strip()
+    if not username or not password:
+        if username or password:
+            logging.warning("上海燃气账号或密码未填写完整，跳过本次查询")
+        else:
+            logging.info("未配置上海燃气，跳过本次查询")
+        return [], [], [], [], []
+    return data_fetcher.fetch_shrq()
+
+
+def run_auxiliary_sources(data_fetcher: DataFetcher, sensor_updator: SensorUpdator):
+    """Refresh water and gas providers without touching the State Grid."""
     # 二开新增：浦东威立雅水费数据（失败不影响国网/燃气）
     try:
         user_id_list, month_usage_total_list, month_usage_water_list, month_usage_dirty_list, month_charge_total_list, month_charge_water_list, month_charge_dirty_list, month_list = data_fetcher.fetch_pdwly()
+        suffixes = _entity_suffixes(user_id_list)
         for i in range(0, len(user_id_list)):
-            profix = _entity_suffix(user_id_list[i], len(user_id_list) > 1, i)
+            profix = suffixes[i]
             if month_usage_total_list[i] is not None:
                 sensor_updator.update(PDWLY_MONTHLY_USAGE_TOTAL_SENSOR_NAME + profix, month_list[i],
                                       month_usage_total_list[i], USAGE_UNIT_CUBE, month=True)
@@ -142,9 +206,10 @@ def run_task(data_fetcher: DataFetcher, sensor_updator: SensorUpdator):
 
     # 二开新增：上海燃气数据（失败不影响国网/水费）
     try:
-        user_id_list, yearly_usage_list, month_usage_list, month_charge_list, month_list = data_fetcher.fetch_shrq()
+        user_id_list, yearly_usage_list, month_usage_list, month_charge_list, month_list = _fetch_configured_gas(data_fetcher)
+        suffixes = _entity_suffixes(user_id_list)
         for i in range(0, len(user_id_list)):
-            profix = _entity_suffix(user_id_list[i], len(user_id_list) > 1, i)
+            profix = suffixes[i]
             # Keep the three gas values on their matching HA entities:
             # charge -> balance, current consumption -> monthly usage, and
             # yearConsumption -> yearly usage.  The previous PR swapped the
@@ -162,10 +227,14 @@ def run_task(data_fetcher: DataFetcher, sensor_updator: SensorUpdator):
         logging.error(f"上海燃气数据刷新任务失败，原因是 [{e}]")
         traceback.print_exc()
 
-    # 国网电力（上游逻辑，含重试）
+def run_grid_task(data_fetcher: DataFetcher):
+    """Refresh the State Grid provider with its existing retry policy."""
     for retry_times in range(1, RETRY_TIMES_LIMIT + 1):
         try:
             data_fetcher.fetch()
+            return
+        except GridEntitySuffixCollisionError as e:
+            logging.error("国网户号无法安全区分，停止本次刷新：%s", e)
             return
         except RuntimeError as e:
             # LLM 配置错误等不可恢复错误，立即退出
@@ -174,6 +243,11 @@ def run_task(data_fetcher: DataFetcher, sensor_updator: SensorUpdator):
         except Exception as e:
             logging.error(f"状态刷新任务失败，原因是 [{e}]，还剩 {RETRY_TIMES_LIMIT - retry_times} 次重试机会。")
             continue
+
+
+def run_task(data_fetcher: DataFetcher, sensor_updator: SensorUpdator):
+    run_auxiliary_sources(data_fetcher, sensor_updator)
+    run_grid_task(data_fetcher)
 
 def logger_init(level: str):
     logger = logging.getLogger()

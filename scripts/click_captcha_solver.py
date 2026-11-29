@@ -16,6 +16,7 @@ import logging
 import os
 import re
 from typing import List, Optional, Tuple
+from urllib.parse import unquote_to_bytes
 
 import requests
 from PIL import Image
@@ -65,7 +66,9 @@ class ClickCaptchaSolver:
 
         # 3. 单次调用找到所有图标
         coords = self._find_all_icons(icon_uris, main_uri, main_width, main_height)
-        if len(coords) < 2:
+        # The reference strip always contains three icons.  Submitting a
+        # partial answer consumes a retry and cannot solve this challenge.
+        if len(coords) != 3:
             return []
 
         # 钳制到主图范围内
@@ -78,11 +81,11 @@ class ClickCaptchaSolver:
         """下载图片，支持 http 和 data URI。"""
         try:
             if url.startswith("data:"):
-                _, encoded = url.split(",", 1)
-                try:
-                    return base64.b64decode(encoded)
-                except Exception:
-                    return base64.b64decode(__import__('urllib.parse').unquote(encoded))
+                metadata, encoded = url.split(",", 1)
+                raw = unquote_to_bytes(encoded)
+                if metadata.lower().endswith(";base64"):
+                    return base64.b64decode(raw, validate=True)
+                return raw
             resp = requests.get(url, timeout=15)
             if resp.status_code == 200:
                 return resp.content
@@ -181,12 +184,6 @@ class ClickCaptchaSolver:
         for x_str, y_str in paren_pairs:
             x, y = float(x_str), float(y_str)
             coords.append((x, y))
-
-        if not coords:
-            # 宽松匹配
-            nums = re.findall(r'(\d+\.?\d+)', text)
-            for i in range(0, len(nums) - 1, 2):
-                coords.append((float(nums[i]), float(nums[i + 1])))
 
         result = []
         for x, y in coords[:3]:

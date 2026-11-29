@@ -7,6 +7,29 @@ import requests
 from const import *
 
 
+def find_entity_suffix_collisions(user_ids):
+    """Return account IDs that would share the legacy four-digit HA suffix.
+
+    Existing entity IDs use the final four characters of each electricity
+    account.  Keep this helper independent of the updater so the fetch path
+    can validate a freshly discovered account list before any state is sent.
+    Blank IDs are ignored; duplicate copies of the same account are harmless.
+    The returned values are tuples to make the result stable and read-only.
+    """
+    grouped = {}
+    for user_id in user_ids or ():
+        account = str(user_id or "").strip()
+        if not account:
+            continue
+        suffix = account[-4:]
+        grouped.setdefault(suffix, set()).add(account)
+    return {
+        suffix: tuple(sorted(accounts))
+        for suffix, accounts in grouped.items()
+        if len(accounts) > 1
+    }
+
+
 def _request_timeout() -> float:
     try:
         timeout = float(os.getenv("HA_REQUEST_TIMEOUT", "30"))
@@ -34,6 +57,19 @@ class SensorUpdator:
             self.balance_notify = UrlPushNotify()
         else:
             self.balance_notify = None
+
+    def _auth_token(self):
+        """Return the token appropriate for the configured Home Assistant URL.
+
+        Supervisor's internal API ignores ``HASS_TOKEN`` and requires the
+        injected ``SUPERVISOR_TOKEN``.  Keep this choice in one place so all
+        REST paths (including the legacy ``send_url`` path) authenticate the
+        same way.
+        """
+        token = os.getenv("SUPERVISOR_TOKEN") if self.base_url == SUPERVISOR_URL else self.token
+        if not token:
+            raise RuntimeError("Home Assistant token is not configured")
+        return token
 
 
     def update_one_userid(self, user_id: str, balance: float, last_daily_date: str, last_daily_usage: float, yearly_charge: float, yearly_usage: float, month_charge: float, month_usage: float, tou_data: dict = None, enhanced_balance: dict = None, bill_tou_data: dict = None, notify=True):
@@ -130,6 +166,15 @@ class SensorUpdator:
                 logging.info(f"缓存数据日期({cache_date})与当前日期({today_str})不一致，需要从国家电网重新获取数据。")
                 return False
 
+        collisions = find_entity_suffix_collisions(data.keys())
+        if collisions:
+            suffixes = ", ".join(sorted(collisions))
+            logging.error(
+                "缓存中存在会映射到同一 HA 实体的国网户号，已拒绝重新推送 "
+                f"(冲突后缀: {suffixes})"
+            )
+            return False
+
         try:
             for user_id, values in data.items():
                 logging.info(f"正在从缓存重新推送用户 {user_id} 的数据。")
@@ -143,11 +188,11 @@ class SensorUpdator:
     def get_sensor_state(self, sensor_name):
         headers = {
             "Content-Type": "application/json",
-            "Authorization": "Bearer " + self.token,
+            "Authorization": "Bearer " + self._auth_token(),
         }
         url = self.base_url + API_PATH + sensor_name
         try:
-            response = requests.get(url, headers=headers, timeout=10)
+            response = requests.get(url, headers=headers, timeout=_request_timeout())
             if response.status_code == 200:
                 return response.json()
             return None
@@ -384,7 +429,7 @@ class SensorUpdator:
     def send_url(self, sensorName, request_body):
         headers = {
             "Content-Type": "application/json",
-            "Authorization": "Bearer " + self.token,
+            "Authorization": "Bearer " + self._auth_token(),
         }
         url = self.base_url + API_PATH + sensorName
         try:
@@ -411,10 +456,9 @@ class SensorUpdator:
         :param sensorState: 传感器的状态
         :param sensorUnit: 传感器的单位
         """
-        token = os.getenv("SUPERVISOR_TOKEN") if self.base_url == SUPERVISOR_URL else self.token
         headers = {
             "Content-Type": "application/json",
-            "Authorization": "Bearer " + token
+            "Authorization": "Bearer " + self._auth_token()
         }
         if month:
             last_updated = datetime.now().strftime("%Y-%m")

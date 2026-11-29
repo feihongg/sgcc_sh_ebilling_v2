@@ -18,6 +18,7 @@ const_stub.API_PATH = "/api/states/"
 # contract without installing dependencies or making network requests.
 requests_stub = types.ModuleType("requests")
 requests_stub.post = Mock()
+requests_stub.get = Mock()
 requests_stub.HTTPError = type("HTTPError", (Exception,), {})
 
 module_path = Path(__file__).parents[1] / "scripts" / "sensor_updator.py"
@@ -41,6 +42,7 @@ class SensorUpdatorRegressionTests(unittest.TestCase):
 
     def tearDown(self):
         os.environ.pop("HA_REQUEST_TIMEOUT", None)
+        os.environ.pop("SUPERVISOR_TOKEN", None)
         self.env_patch.stop()
 
     @patch.object(sensor_updator.requests, "post")
@@ -82,6 +84,69 @@ class SensorUpdatorRegressionTests(unittest.TestCase):
         self.updater.update("sensor.gas", None, 126.5, "CNY")
 
         self.assertEqual(post.call_args.kwargs["timeout"], 30.0)
+
+    @patch.object(sensor_updator.requests, "post")
+    def test_send_url_uses_supervisor_token_for_internal_url(self, post):
+        post.return_value = Mock(status_code=200)
+        os.environ["HASS_URL"] = "http://supervisor/core/"
+        os.environ["SUPERVISOR_TOKEN"] = "supervisor-token"
+        updater = sensor_updator.SensorUpdator()
+
+        updater.send_url("sensor.gas", {"state": 42})
+
+        self.assertEqual(post.call_args.kwargs["headers"]["Authorization"], "Bearer supervisor-token")
+
+    @patch.object(sensor_updator.requests, "get")
+    def test_get_sensor_state_uses_configured_timeout_and_supervisor_token(self, get):
+        get.return_value = Mock(status_code=200, json=lambda: {"state": "ok"})
+        os.environ["HASS_URL"] = "http://supervisor/core"
+        os.environ["SUPERVISOR_TOKEN"] = "supervisor-token"
+        os.environ["HA_REQUEST_TIMEOUT"] = "4.25"
+        updater = sensor_updator.SensorUpdator()
+
+        self.assertEqual(updater.get_sensor_state("sensor.gas"), {"state": "ok"})
+        kwargs = get.call_args.kwargs
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer supervisor-token")
+        self.assertEqual(kwargs["timeout"], 4.25)
+
+    @patch.object(sensor_updator.requests, "post")
+    def test_send_url_fails_clearly_when_token_missing(self, post):
+        os.environ["HASS_URL"] = "http://supervisor/core"
+        os.environ.pop("SUPERVISOR_TOKEN", None)
+        updater = sensor_updator.SensorUpdator()
+
+        with self.assertRaisesRegex(RuntimeError, "token"):
+            updater.send_url("sensor.gas", {"state": 42})
+        post.assert_not_called()
+
+    def test_find_entity_suffix_collisions_ignores_duplicate_copies(self):
+        collisions = sensor_updator.find_entity_suffix_collisions([
+            "1234567891001", "9876543211001", "9876543211001", "1234567893002", ""
+        ])
+        self.assertEqual(collisions, {"1001": ("1234567891001", "9876543211001")})
+
+    def test_republish_rejects_suffix_collision_before_push(self):
+        # Keep this test compatible with Python versions where unittest does
+        # not provide tmp_path: use a uniquely named temporary file instead.
+        import tempfile
+        import json
+        from datetime import datetime
+
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as handle:
+            cache_file = handle.name
+            timestamp = datetime.now().isoformat()
+            json.dump({
+                "1234567891001": {"timestamp": timestamp},
+                "9876543211001": {"timestamp": timestamp},
+            }, handle)
+        try:
+            updater = sensor_updator.SensorUpdator()
+            updater._get_cache_file = Mock(return_value=cache_file)
+            updater.update_one_userid = Mock()
+            self.assertFalse(updater.republish())
+            updater.update_one_userid.assert_not_called()
+        finally:
+            os.unlink(cache_file)
 
 
 if __name__ == "__main__":

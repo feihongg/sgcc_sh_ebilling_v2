@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import re
 import ast
@@ -9,6 +10,7 @@ import subprocess
 
 import random
 import base64
+import hashlib
 import sqlite3
 import requests
 import traceback
@@ -69,26 +71,103 @@ def _redact_identifier(value):
 
 
 def _safe_table_name(prefix, value):
-    """Make a deterministic SQLite table identifier from a remote ID."""
-    suffix = re.sub(r"[^A-Za-z0-9_]", "_", str(value))
-    return prefix + (suffix or "unknown")
+    """Make a deterministic, collision-resistant SQLite table identifier.
+
+    Existing identifiers containing only ASCII letters, digits, and ``_``
+    retain their old names.  Sanitising arbitrary IDs can otherwise make
+    ``a-b`` and ``a_b`` share a table, so special-character IDs receive a
+    short hash suffix.  Existing legacy tables created from such IDs are not
+    auto-migrated; operators must copy them explicitly if historical data is
+    needed.
+    """
+    raw = str(value or "")
+    if re.fullmatch(r"[A-Za-z0-9_]+", raw):
+        return prefix + raw
+    suffix = re.sub(r"[^A-Za-z0-9_]", "_", raw) or "unknown"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+    return f"{prefix}{suffix}_{digest}"
 
 def _build_shrq_bill_query(user, timestamp=None):
     """Build the bill query for one Shanghai gas account.
 
     ``queryAccountListByUserCode`` returns the company code for each account.
-    The old implementation always sent ``PD``, which made non-PD accounts
-    return an unrelated/empty bill. Keep ``PD`` only as a compatibility
-    fallback for legacy account-list responses that omit the field.
+    Never guess a company code: sending ``PD`` for an account from another
+    company can return an unrelated bill.  The caller can skip the account
+    when a legacy response omits this field.
     """
     if not isinstance(user, dict) or not user.get("accountId"):
         raise ValueError("上海燃气账户缺少 accountId")
+    company_code = str(user.get("companyCode") or "").strip()
+    if not company_code:
+        raise ValueError("上海燃气账户缺少 companyCode，已跳过以避免错查")
     return {
         "customerId": user["accountId"],
-        "companyCode": user.get("companyCode") or "PD",
+        "companyCode": company_code,
         "origin": "PC",
         "timestamp": int(time.time() * 1000) if timestamp is None else timestamp,
     }
+
+
+class RetryableGridFetchError(Exception):
+    """A national-grid refresh failure that the scheduler may retry."""
+
+class GridEntitySuffixCollisionError(Exception):
+    """Configured accounts would overwrite existing HA entity IDs."""
+
+def _grid_query_year(current=None, previous_year_selected=False):
+    """Return the year actually selected in the national-grid year picker."""
+    current = current or datetime.now()
+    if current.month == 1 and previous_year_selected:
+        return current.year - 1
+    return current.year
+
+def _duplicate_user_suffixes(user_ids):
+    """Return duplicate four-digit suffixes without changing entity names."""
+    counts = {}
+    for user_id in user_ids or []:
+        suffix = str(user_id)[-4:]
+        counts[suffix] = counts.get(suffix, 0) + 1
+    return {suffix for suffix, count in counts.items() if count > 1}
+
+def _normalize_grid_month(label, year=None):
+    """Return a sortable ``YYYY-MM`` month for Vue/DOM labels.
+
+    The legacy DOM table uses labels such as ``9月1日-9月30日`` while the
+    Vue state normally uses ``YYYY-MM``.  Keeping the year in the normalized
+    value avoids lexicographic errors (``9月`` sorting after ``12月``) and
+    preserves the previous-year selection made in January.
+    """
+    text = str(label or "").strip()
+    match = re.search(r"(\d{4})\s*[-/.年]\s*(\d{1,2})", text)
+    if match:
+        return f"{int(match.group(1)):04d}-{int(match.group(2)):02d}"
+    match = re.search(r"(\d{1,2})\s*月", text)
+    if match and year is not None:
+        return f"{int(year):04d}-{int(match.group(1)):02d}"
+    return text
+
+def _grid_month_sort_key(label):
+    """Return a numeric key for normalized or legacy month labels."""
+    normalized = _normalize_grid_month(label)
+    match = re.fullmatch(r"(\d{4})-(\d{2})", normalized)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    match = re.search(r"(\d{1,2})\s*月", str(label or ""))
+    return (0, int(match.group(1))) if match else (-1, -1)
+
+def _latest_grid_month_values(months, usages, charges):
+    """Pick the newest month without treating a date as a numeric value."""
+    if not months:
+        return None, None
+    rows = []
+    for index, month in enumerate(months):
+        usage = usages[index] if index < len(usages) else None
+        charge = charges[index] if index < len(charges) else None
+        usage = None if usage in (None, "") else usage
+        charge = None if charge in (None, "") else charge
+        rows.append((_grid_month_sort_key(month), usage, charge))
+    _, usage, charge = max(enumerate(rows), key=lambda item: (item[1][0], item[0]))[1]
+    return usage, charge
 
 
 def _write_shrq_bill_slot(
@@ -108,11 +187,144 @@ def _write_shrq_bill_slot(
     if not bills:
         return False
     bill = bills[0]
-    yearly_usage_list[account_index] = bill.get("yearConsumption", "")
-    month_usage_list[account_index] = bill.get("consumption", "")
-    month_charge_list[account_index] = bill.get("money", "")
-    month_list[account_index] = bill.get("billYM", "")
+    yearly_usage_list[account_index] = _optional_bill_number(bill.get("yearConsumption"))
+    month_usage_list[account_index] = _optional_bill_number(bill.get("consumption"))
+    month_charge_list[account_index] = bill.get("money")
+    month_list[account_index] = bill.get("billYM") or None
     return True
+
+
+def _safe_bill_money(value):
+    """Parse a gas bill amount without allowing one malformed row to abort an account."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    try:
+        parsed = float(str(value).replace(",", "").strip())
+        return parsed if math.isfinite(parsed) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _optional_bill_number(value):
+    """Preserve valid provider values but turn missing/invalid numerics into None."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    return value if _safe_bill_money(value) is not None else None
+
+
+def _select_shrq_bills(bills):
+    """Filter and sort gas bills so the newest meter reading is selected.
+
+    The API does not guarantee order and may include payment/placeholder rows
+    without a meter reading.  Keep every row with a meter reading, including
+    a newest row whose amount is malformed; its fee becomes ``None`` rather
+    than silently falling back to an older bill.
+    """
+    valid = []
+    for raw in bills or []:
+        if not isinstance(raw, dict) or not raw.get("readDate"):
+            continue
+        row = dict(raw)
+        money = _safe_bill_money(row.get("money"))
+        # Represent an absent amount consistently; an empty string is not a
+        # meaningful HA sensor state.  Invalid amounts are also unknown, but
+        # the bill itself remains eligible by date.
+        row["money"] = money
+        valid.append(row)
+    valid.sort(
+        key=lambda bill: (
+            *_bill_period_sort_key(bill.get("billYM")),
+            str(bill.get("readDate") or ""),
+        ),
+        reverse=True,
+    )
+    return valid
+
+
+def _bill_period_sort_key(value):
+    """Return numeric year/month components for zero-padded or plain periods."""
+    text = str(value or "").strip()
+    match = re.match(r"^(\d{4})[-/]([0-9]{1,2})", text)
+    if not match:
+        return (-1, -1, text)
+    year, month = int(match.group(1)), int(match.group(2))
+    return (year, month, text)
+
+
+def _pdwly_bill_sort_key(row):
+    """Sort water rows by year/month while tolerating malformed rows."""
+    if not isinstance(row, dict):
+        return ("", 0, "")
+    try:
+        month = int(row.get("MONTH") or 0)
+    except (TypeError, ValueError):
+        month = 0
+    return (
+        str(row.get("YEAR") or ""),
+        month,
+        str(row.get("COPYMETERDATE") or ""),
+    )
+
+
+def _normalise_pdwly_bill(bill):
+    """Convert one water API row to storage and HA values.
+
+    ``SUMPAY`` is the provider's total and takes precedence over the two
+    component fees.  The date is the criterion for selecting the current row;
+    missing numeric fields remain ``None`` so a newest row is never replaced
+    by an older, more complete row.
+    """
+    if not isinstance(bill, dict):
+        raise ValueError("水费账单不是对象")
+    year_text = str(bill.get("YEAR") or "")
+    try:
+        month_value = int(bill.get("MONTH") or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("水费账单月份无效") from exc
+    if not year_text or not 1 <= month_value <= 12:
+        raise ValueError("水费账单缺少有效年月")
+
+    water_num = _safe_bill_money(bill.get("WATERNUM"))
+    dirty_num = _safe_bill_money(bill.get("DIRTYNUM"))
+    water_fee = _safe_bill_money(bill.get("WATERFEE"))
+    dirty_fee = _safe_bill_money(bill.get("DIRTYFEE"))
+    component_total = (
+        water_fee + dirty_fee
+        if water_fee is not None and dirty_fee is not None
+        else None
+    )
+    official_total = _safe_bill_money(bill.get("SUMPAY"))
+    total_charge = official_total if official_total is not None else component_total
+    month = f"{month_value:02d}"
+    date = year_text + "-" + month
+    return {
+        "date": date,
+        "sumpay": total_charge,
+        "copymeterstatus": str(bill.get("COPYMETERSTATUS", "")),
+        "prevmeterdata": str(bill.get("PREVMETERDATA", "")),
+        "meterdata": bill.get("METERDATA", ""),
+        "waternum": water_num,
+        "dirtynum": dirty_num,
+        "waterfee": water_fee,
+        "waterprice": bill.get("WATERPRICE", ""),
+        "dirtyprice": bill.get("DIRTYPRICE", ""),
+        "dirtyfee": dirty_fee,
+        "paytime": bill.get("PAYTIME", ""),
+        "billstatus": str(bill.get("BILLSTATUS", "")),
+        "copymeterdate": bill.get("COPYMETERDATE", ""),
+        "nextdate": bill.get("NEXTDATE", ""),
+        "_usage_total": water_num + dirty_num if water_num is not None and dirty_num is not None else None,
+        "_usage_water": water_num,
+        "_usage_dirty": dirty_num,
+        "_charge_total": total_charge,
+        "_charge_water": water_fee,
+        "_charge_dirty": dirty_fee,
+    }
+
+
+def _sensor_number(value):
+    """Keep missing numeric values as ``None`` instead of the string 'None'."""
+    return None if value is None else str(value)
 
 
 def _write_pdwly_bill_slot(
@@ -192,8 +404,18 @@ class DataFetcher:
 
         self.DRIVER_IMPLICITY_WAIT_TIME = int(os.getenv("DRIVER_IMPLICITY_WAIT_TIME", 60))
         self.RETRY_TIMES_LIMIT = int(os.getenv("RETRY_TIMES_LIMIT", 5))
+        # Network calls for the optional providers must not hang the whole
+        # scheduled update indefinitely.
+        try:
+            self.REQUEST_TIMEOUT = max(1, int(os.getenv("REQUEST_TIMEOUT", 30)))
+        except (TypeError, ValueError):
+            self.REQUEST_TIMEOUT = 30
         self.LOGIN_EXPECTED_TIME = int(os.getenv("LOGIN_EXPECTED_TIME", 10))
         self.RETRY_WAIT_TIME_OFFSET_UNIT = int(os.getenv("RETRY_WAIT_TIME_OFFSET_UNIT", 10))
+        current_grid_year = str(datetime.now().year)
+        self._last_grid_yearly_query_year = current_grid_year
+        self._last_grid_month_query_year = current_grid_year
+        self._last_grid_query_year = current_grid_year
         self.IGNORE_USER_ID = os.getenv("IGNORE_USER_ID", "xxxxx,xxxxx").split(",")
         # Keep both configuration generations: DB_TYPE=sqlite/mysql enables
         # storage, and the older ENABLE_DATABASE_STORAGE=true does the same.
@@ -743,7 +965,12 @@ class DataFetcher:
                         ct = response.headers.get("content-type", "")
                         if "json" in ct:
                             body = response.text()
-                            logging.info(f"[网络] 登录API响应: url={url[:100]}, status={response.status}, body={body[:300]}")
+                            # Authentication responses may contain tokens or
+                            # account data; log metadata only.
+                            logging.info(
+                                f"[网络] 登录API响应: url={url[:100]}, "
+                                f"status={response.status}, body_length={len(body)}"
+                            )
                             if "RK001" in body:
                                 self._rk001_detected = True
                                 logging.error("[RK001拦截] 登录API返回风控码")
@@ -1189,38 +1416,30 @@ class DataFetcher:
         try:
             return self._fetch_pdwly()
         except Exception as e:
-            traceback.print_exc()
-            logging.error(
-                f"Webdriver quit abnormly, reason: {e}. {self.RETRY_TIMES_LIMIT} retry times left.")
+            logging.error("浦东威立雅查询失败（%s）", type(e).__name__)
+            raise
 
     def _fetch_pdwly(self):
         """main logic here"""
 
-        try:
-            # 获取上海燃气数据
-            user_id_list, month_usage_total_list, month_usage_water_list, month_usage_dirty_list, month_charge_total_list, month_charge_water_list, month_charge_dirty_list, month_list = self._get_pdwly_data()
-            return user_id_list, month_usage_total_list, month_usage_water_list, month_usage_dirty_list, month_charge_total_list, month_charge_water_list, month_charge_dirty_list, month_list
-        finally:
-            logging.info("Fetching pdwly data successfully.")
+        result = self._get_pdwly_data()
+        logging.info("浦东威立雅数据查询已完成")
+        return result
 
     def fetch_shrq(self):
         """the entry, only retry logic here """
         try:
             return self._fetch_shrq()
         except Exception as e:
-            traceback.print_exc()
-            logging.error(
-                f"Webdriver quit abnormly, reason: {e}. {self.RETRY_TIMES_LIMIT} retry times left.")
+            logging.error("上海燃气查询失败（%s）", type(e).__name__)
+            raise
 
     def _fetch_shrq(self):
         """main logic here"""
 
-        try:
-            # 获取上海燃气数据
-            user_id_list, yearly_usage_list, month_usage_list, month_charge_list, month_list = self._get_shrq_data()
-            return user_id_list, yearly_usage_list, month_usage_list, month_charge_list, month_list
-        finally:
-            logging.info("Fetching shrq data successfully.")
+        result = self._get_shrq_data()
+        logging.info("上海燃气数据查询已完成")
+        return result
 
     def _get_pdwly_data(self):
         # 当前月份
@@ -1249,9 +1468,10 @@ class DataFetcher:
             }
             attempts = 0
             max_retries = 5
+            succeeded = False
             while attempts < max_retries:
                 try:
-                    rsp = requests.get(pdwly_url, headers=header)
+                    rsp = requests.get(pdwly_url, headers=header, timeout=self.REQUEST_TIMEOUT)
                     rsp_data = json.loads(rsp.text)
                     if rsp_data["code"] == "1":
                         self.connect_user_db_pdwly_bill(user)
@@ -1262,35 +1482,28 @@ class DataFetcher:
                         month_charge_water_list_tmp = []
                         month_charge_dirty_list_tmp = []
                         month_list_tmp = []
-                        for bill in json.loads(rsp_data['data']):
-                            if int(bill.get('MONTH', '')) < 10:
-                                month = '0' + str(bill.get('MONTH', ''))
-                            else:
-                                month = str(bill.get('MONTH', ''))
-                            dic = {
-                                'date': bill.get('YEAR', '') + '-' + month,
-                                'sumpay': float(bill.get('SUMPAY', '')),
-                                'copymeterstatus': str(bill.get('COPYMETERSTATUS', '')),
-                                'prevmeterdata': str(bill.get('PREVMETERDATA', '')),
-                                'meterdata': bill.get('METERDATA', ''),
-                                'waternum': str(bill.get('WATERNUM', '')),
-                                'dirtynum': str(bill.get('DIRTYNUM', '')),
-                                'waterfee': bill.get('WATERFEE', ''),
-                                'waterprice': bill.get('WATERPRICE', ''),
-                                'dirtyprice': bill.get('DIRTYPRICE', ''),
-                                'dirtyfee': bill.get('DIRTYFEE', ''),
-                                'paytime': bill.get('PAYTIME', ''),
-                                'billstatus': str(bill.get('BILLSTATUS', '')),
-                                'copymeterdate': bill.get('COPYMETERDATE', ''),
-                                'nextdate': bill.get('NEXTDATE', '')
-                            }
-                            month_usage_total_list_tmp.append(str(float(bill.get('WATERNUM', '0')) + float(bill.get('DIRTYNUM', '0'))))
-                            month_usage_water_list_tmp.append(str(bill.get('WATERNUM', '')))
-                            month_usage_dirty_list_tmp.append(str(bill.get('DIRTYNUM', '')))
-                            month_charge_total_list_tmp.append(str(float(bill.get('WATERFEE', '0')) + float(bill.get('DIRTYFEE', '0'))))
-                            month_charge_water_list_tmp.append(str(bill.get('WATERFEE', '')))
-                            month_charge_dirty_list_tmp.append(str(bill.get('DIRTYFEE', '')))
-                            month_list_tmp.append(bill.get('YEAR', '') + '-' + month)
+                        raw_water_bills = json.loads(rsp_data['data'])
+                        # The endpoint may return newest/oldest rows in either
+                        # order.  Select the newest by the official year/month
+                        # fields instead of trusting response order.
+                        water_bills = sorted(
+                            raw_water_bills,
+                            key=_pdwly_bill_sort_key,
+                        )
+                        for bill in water_bills:
+                            try:
+                                normalised = _normalise_pdwly_bill(bill)
+                            except (TypeError, ValueError):
+                                logging.warning("浦东水费返回一条无法解析的账单，已跳过")
+                                continue
+                            dic = {key: value for key, value in normalised.items() if not key.startswith("_")}
+                            month_usage_total_list_tmp.append(_sensor_number(normalised["_usage_total"]))
+                            month_usage_water_list_tmp.append(_sensor_number(normalised["_usage_water"]))
+                            month_usage_dirty_list_tmp.append(_sensor_number(normalised["_usage_dirty"]))
+                            month_charge_total_list_tmp.append(_sensor_number(normalised["_charge_total"]))
+                            month_charge_water_list_tmp.append(_sensor_number(normalised["_charge_water"]))
+                            month_charge_dirty_list_tmp.append(_sensor_number(normalised["_charge_dirty"]))
+                            month_list_tmp.append(normalised["date"])
                             # 插入到数据库
                             try:
                                 self.insert_data_pdwly_bill(dic)
@@ -1322,15 +1535,25 @@ class DataFetcher:
                         )
                         logging.info(
                             f"获取浦东水费账户 {_redact_identifier(user)} 账单数据成功.")
-                        attempts = 6
+                        succeeded = True
+                        attempts = max_retries
                     else:
                         logging.info(
                             f"获取浦东水费账户 {_redact_identifier(user)} 账单数据不成功，重试中。。。")
 
                 except Exception as e:
-                    logging.error(f"获取浦东水费账户 {_redact_identifier(user)} 账单数据失败，超过最大重试次数: {type(e).__name__}.")
+                    logging.error(
+                        f"获取浦东水费账户 {_redact_identifier(user)} 账单数据失败: "
+                        f"{type(e).__name__}，将按重试策略继续"
+                    )
                 attempts += 1
-                time.sleep(5)  # 等待指定的时间后重试
+                if attempts < max_retries:
+                    time.sleep(5)  # 等待指定的时间后重试
+
+            if not succeeded and attempts >= max_retries:
+                logging.error(
+                    f"获取浦东水费账户 {_redact_identifier(user)} 已达到重试上限，保留空结果槽位"
+                )
 
         user_id_list = pdwly_ids
         return user_id_list, month_usage_total_list, month_usage_water_list, month_usage_dirty_list, month_charge_total_list, month_charge_water_list, month_charge_dirty_list, month_list
@@ -1344,7 +1567,7 @@ class DataFetcher:
         max_retries = 5
         while attempts < max_retries:
             try:
-                get_img = requests.get(img_url + str(timestamp))
+                get_img = requests.get(img_url + str(timestamp), timeout=self.REQUEST_TIMEOUT)
                 if get_img.status_code == 200:
                     img_data = json.loads(get_img.text)
                     try:
@@ -1381,7 +1604,7 @@ class DataFetcher:
         
                             """
                             img_code = result.splitlines()[-1]
-                            logging.info(f"上海燃气登录验证码：{img_code}")
+                            logging.info("上海燃气登录验证码已识别（内容已隐藏）")
 
                             time.sleep(2)
                             timestamp = int(time.time())
@@ -1397,7 +1620,12 @@ class DataFetcher:
                                 "timestamp": timestamp * 1000
                             }
                             try:
-                                login = requests.post(login_url, data=json.dumps(post_data), headers=self.header)
+                                login = requests.post(
+                                    login_url,
+                                    data=json.dumps(post_data),
+                                    headers=self.header,
+                                    timeout=self.REQUEST_TIMEOUT,
+                                )
                                 login_data = json.loads(login.text)
                                 token = login_data['token']
                                 if login_data['resultCode'] != '0000':
@@ -1410,7 +1638,12 @@ class DataFetcher:
                                     url = 'https://web-api.shgas.com.cn/v1/user/queryAccountListByUserCode'
                                     query_data = {"timestamp": int(time.time()) * 1000}
                                     self.header['token'] = token
-                                    rsp = requests.post(url, data=json.dumps(query_data), headers=self.header)
+                                    rsp = requests.post(
+                                        url,
+                                        data=json.dumps(query_data),
+                                        headers=self.header,
+                                        timeout=self.REQUEST_TIMEOUT,
+                                    )
                                     # 获取用户id
                                     self.shrq_userid = json.loads(rsp.text)['accountList']
                                     # Keep one result slot per account.  A failed
@@ -1426,17 +1659,36 @@ class DataFetcher:
                                         time.sleep(15)
                                         shrq_bill_url = 'https://web-api.shgas.com.cn/v1/accountingService/queryBills'
 
-                                        query_data = _build_shrq_bill_query(user)
                                         try:
-                                            rsp = requests.post(shrq_bill_url, data=json.dumps(query_data), headers=self.header)
+                                            query_data = _build_shrq_bill_query(user)
+                                        except ValueError as exc:
+                                            logging.warning(
+                                                "上海燃气账户 %s 缺少公司代码，跳过本户：%s",
+                                                _redact_identifier(customerId),
+                                                exc,
+                                            )
+                                            continue
+                                        try:
+                                            rsp = requests.post(
+                                                shrq_bill_url,
+                                                data=json.dumps(query_data),
+                                                headers=self.header,
+                                                timeout=self.REQUEST_TIMEOUT,
+                                            )
                                             rsp_data = json.loads(rsp.text)
                                             if rsp_data["resultCode"] == "0000":
                                                 self.connect_user_db_shrq_bill(customerId)
-                                                bills = rsp_data.get('bills') or []
+                                                raw_bills = rsp_data.get('bills') or []
+                                                bills = _select_shrq_bills(raw_bills)
+                                                if raw_bills and not bills:
+                                                    logging.warning(
+                                                        "上海燃气账户 %s 没有可确认的抄表账单，保留空结果槽位",
+                                                        _redact_identifier(customerId),
+                                                    )
                                                 for bill in bills:
                                                     dic = {
                                                         'date': bill.get('billYM', ''),
-                                                        'money': float(bill.get('money', '')),
+                                                        'money': _safe_bill_money(bill.get('money')),
                                                         'paymentStatus': str(bill.get('paymentStatus', '')),
                                                         'billingDate': str(bill.get('billingDate', '')),
                                                         'billingType': bill.get('billingType', ''),
@@ -1483,9 +1735,14 @@ class DataFetcher:
                                                     self.connect.close()
                                                     self.connect = None
                                             else:
-                                                logging.error(f"获取上海燃气账户 {_redact_identifier(customerId)} 账单数据失败,稍后将继续重试")
+                                                logging.error(
+                                                    f"获取上海燃气账户 {_redact_identifier(customerId)} 账单数据失败，跳过本户并继续其他户号"
+                                                )
                                         except Exception as e:
-                                            logging.error(f"获取上海燃气账户 {_redact_identifier(customerId)} 账单数据失败: {type(e).__name__}.稍后将继续重试")
+                                            logging.error(
+                                                f"获取上海燃气账户 {_redact_identifier(customerId)} 账单数据失败: "
+                                                f"{type(e).__name__}，跳过本户并继续其他户号"
+                                            )
                                     user_id_list = self.shrq_userid
                                     return user_id_list, yearly_usage_list, month_usage_list, month_charge_list, month_list
                             except Exception as e:
@@ -1503,7 +1760,21 @@ class DataFetcher:
             attempts += 1
             time.sleep(5)  # 等待指定的时间后重试
 
-        logging.debug(f"超过最大重试次数，明日将继续重试。")
+        raise RuntimeError("上海燃气登录或获取数据失败，已达到重试上限")
+
+    def _close_browser_resources(self):
+        """Best-effort cleanup for retryable failures during account discovery."""
+        try:
+            if getattr(self, "_browser", None):
+                self._browser.close()
+        except Exception:
+            logging.debug("国网浏览器关闭失败", exc_info=True)
+        try:
+            if getattr(self, "_pw", None):
+                self._pw.stop()
+        except Exception:
+            logging.debug("Playwright 关闭失败", exc_info=True)
+
 
     def fetch(self):
         try:
@@ -1546,27 +1817,50 @@ class DataFetcher:
         except Exception:
             pass
         time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-        user_id_list = self._get_user_ids()
+        try:
+            user_id_list = self._get_user_ids()
+        except Exception:
+            self._close_browser_resources()
+            raise
+        if not user_id_list:
+            self._close_browser_resources()
+            raise RetryableGridFetchError("未读取到任何国网户号")
+        duplicate_suffixes = _duplicate_user_suffixes(user_id_list)
+        if duplicate_suffixes:
+            logging.error(
+                "多个国网户号共享相同末四位后缀（%s），为避免覆盖 HA 实体，已停止本次刷新",
+                ", ".join(sorted(duplicate_suffixes)),
+            )
+            self._close_browser_resources()
+            raise GridEntitySuffixCollisionError("国网户号末四位冲突，已停止推送")
+        failed_user_count = 0
         for userid_index, user_id in enumerate(user_id_list):
             try:
                 self._random_delay(1, 3)
                 self._page.goto(BALANCE_URL)
                 time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-                self._choose_current_userid(userid_index)
+                self._choose_current_userid(
+                    userid_index, user_id, require_validation=len(user_id_list) > 1)
                 time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
                 if self._get_current_userid() in self.IGNORE_USER_ID:
                     continue
                 balance, ldd, ldu, yc, yu, mc, mu, td, eb, bt = self._get_all_data(
-                    user_id, userid_index)
+                    user_id, userid_index, require_validation=len(user_id_list) > 1)
                 updator.update_one_userid(
                     user_id, balance, ldd, ldu, yc, yu, mc, mu,
                     tou_data=td, enhanced_balance=eb, bill_tou_data=bt)
                 time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
             except Exception as e:
+                failed_user_count += 1
+                logging.error(
+                    f"国网账户 {_redact_identifier(user_id)} 刷新失败: {type(e).__name__}")
                 continue
-        self._browser.close()
-        if getattr(self, '_pw', None):
-            self._pw.stop()
+        self._close_browser_resources()
+        if user_id_list and failed_user_count == len(user_id_list):
+            # ``main.run_task`` treats RuntimeError as a fatal configuration/
+            # LLM failure.  Use a dedicated ordinary exception so a transient
+            # grid outage follows its normal retry path.
+            raise RetryableGridFetchError("所有国网账户刷新失败")
     def _get_current_userid(self) -> str:
         """读取当前页面的用户户号（兼容多种页面布局）"""
         # 方式一：从"用电户号"标签中读取
@@ -1597,7 +1891,8 @@ class DataFetcher:
         logging.warning("无法读取当前户号")
         return ""
 
-    def _choose_current_userid(self, userid_index):
+    def _choose_current_userid(self, userid_index, expected_user_id=None,
+                               require_validation=False):
         """切换到指定索引的用户户号"""
         # 关闭确认弹窗（如果有）
         elements = self._page.query_selector_all(".button_confirm")
@@ -1608,8 +1903,17 @@ class DataFetcher:
                 pass
         time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
 
-        # 点击 el-select 的 suffix 箭头打开下拉（不触发 toggle-close）
-        self._click_button(self._page, ".el-select .el-input__suffix")
+        # The balance page may use either Element-UI select or the older
+        # dropdown.  Do not force a select click when only ``el-dropdown``
+        # exists; that leaves the previous account selected.
+        selects = self._page.query_selector_all(".el-select")
+        dropdowns = self._page.query_selector_all(".el-dropdown")
+        if selects:
+            self._click_button(self._page, ".el-select .el-input__suffix")
+        elif dropdowns:
+            self._click_button(self._page, "xpath=//div[contains(@class,'el-dropdown')]/span")
+        else:
+            raise RuntimeError("未找到户号切换控件")
         # 等待下拉选项出现
         try:
             self._page.wait_for_selector(
@@ -1623,10 +1927,19 @@ class DataFetcher:
         # 获取下拉选项并点击目标
         options = self._get_visible_user_options()
         if userid_index >= len(options):
-            logging.error(f"用户索引 {userid_index} 超出范围, 共 {len(options)} 个选项")
-            return
+            raise RetryableGridFetchError(
+                f"用户索引 {userid_index} 超出范围, 共 {len(options)} 个选项")
         options[userid_index].click()
         logging.info(f"已切换到用户索引 {userid_index}")
+        if expected_user_id is not None:
+            current_user_id = self._get_current_userid()
+            if current_user_id and str(current_user_id) != str(expected_user_id):
+                raise RetryableGridFetchError(
+                    f"户号切换校验失败，期望账户 {_redact_identifier(expected_user_id)}")
+            if not current_user_id:
+                if require_validation:
+                    raise RetryableGridFetchError("多户号切换后无法读取当前户号，已停止推送")
+                logging.warning("户号切换后无法读取当前户号，跳过严格校验")
 
     def _get_visible_user_options(self):
         """获取可见的用户下拉选项（兼容 el-dropdown 和 el-select）。
@@ -1666,7 +1979,7 @@ class DataFetcher:
         return result
 
 
-    def _get_all_data(self, user_id, userid_index):
+    def _get_all_data(self, user_id, userid_index, require_validation=False):
         logging.info(f"[{user_id}] 正在获取电费余额...")
         balance = self._get_electric_balance()
         if balance is None:
@@ -1682,8 +1995,14 @@ class DataFetcher:
         self._page.goto(ELECTRIC_USAGE_URL)
         time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
         try:
-            self._choose_current_userid(userid_index)
+            self._choose_current_userid(
+                userid_index, user_id, require_validation=require_validation)
         except Exception as e:
+            if require_validation:
+                if isinstance(e, (RetryableGridFetchError, GridEntitySuffixCollisionError)):
+                    raise
+                raise RetryableGridFetchError(
+                    f"多户号用电量页面切换失败: {type(e).__name__}") from e
             logging.warning(f"[{user_id}] 用电量页面用户切换失败 (非致命): {e}")
         time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
 
@@ -1702,7 +2021,13 @@ class DataFetcher:
             logging.warning(f"[{user_id}] Vue state 提取失败: {e}")
 
         # ── 年度数据 ──
-        if usage_info:
+        has_vue_yearly_data = bool(
+            usage_info and (
+                usage_info.get("yearly_usage") is not None
+                or usage_info.get("yearly_charge") is not None
+            )
+        )
+        if has_vue_yearly_data:
             yearly_usage = usage_info.get("yearly_usage")
             yearly_charge = usage_info.get("yearly_charge")
             logging.info(f"[{user_id}] 年度用电量: {yearly_usage} 度, 年度电费: {yearly_charge} 元 (Vue)")
@@ -1718,8 +2043,14 @@ class DataFetcher:
         if usage_info and usage_info.get("months"):
             months_raw = usage_info["months"]
             month = [m.get("month", "") for m in months_raw]
-            month_usage = [str(m.get("total_usage", "")) for m in months_raw]
-            month_charge = [str(m.get("total_charge", "")) for m in months_raw]
+            month_usage = [
+                None if m.get("total_usage") in (None, "") else str(m.get("total_usage"))
+                for m in months_raw
+            ]
+            month_charge = [
+                None if m.get("total_charge") in (None, "") else str(m.get("total_charge"))
+                for m in months_raw
+            ]
             for i in range(len(month)):
                 logging.info(f"[{user_id}] {month[i]}: 用电 {month_usage[i]} 度, 电费 {month_charge[i]} 元 (Vue)")
         else:
@@ -1783,13 +2114,9 @@ class DataFetcher:
         else:
             logging.info(f"[{user_id}] 未配置数据库, 跳过数据存储")
 
-        # 按月排序取最新月（month 格式 "YYYY-MM" 可直接字符串比较）
-        if month and month_charge and month_usage:
-            sorted_triples = sorted(zip(month, month_usage, month_charge), key=lambda t: t[0])
-            _, month_usage, month_charge = sorted_triples[-1]
-        else:
-            month_usage = month[-1] if month else None
-            month_charge = month[-1] if month else None
+        # 按实际年月取最新值；缺失的费用/用量保持 None，不能回填日期文本。
+        month_usage, month_charge = _latest_grid_month_values(
+            month or [], month_usage or [], month_charge or [])
 
         return balance, last_daily_date, last_daily_usage, yearly_charge, yearly_usage, month_charge, month_usage, tou_data, enhanced_balance, bill_tou_data
 
@@ -1901,14 +2228,16 @@ class DataFetcher:
             return None
 
     def _get_yearly_data(self):
-
+        query_year = _grid_query_year()
         try:
             if datetime.now().month == 1:
                 self._click_button(self._page, "xpath=" + '//*[@id="pane-first"]/div[1]/div/div[1]/div/div/input')
                 time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
                 span_element = self._page.query_selector("xpath=" +  f"//span[text() = '{datetime.now().year - 1}']")
-                span_element.click()
-                time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
+                if span_element:
+                    span_element.click()
+                    query_year = _grid_query_year(previous_year_selected=True)
+                    time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
             self._click_button(self._page, "xpath=" + "//div[@class='el-tabs__nav is-top']/div[@id='tab-first']")
             time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
             # 等待数据显示
@@ -1917,6 +2246,8 @@ class DataFetcher:
         except Exception as e:
             logging.error(f"年度数据获取失败: {e}")
             return None, None
+        self._last_grid_yearly_query_year = str(query_year)
+        self._last_grid_query_year = str(query_year)
 
         # 获取数据
         try:
@@ -1953,6 +2284,9 @@ class DataFetcher:
 
     def _get_month_usage(self):
         """获取每月用电量（从月度电费 tab 的表格中提取）"""
+        query_year = _grid_query_year()
+        self._last_grid_month_query_year = str(query_year)
+        self._last_grid_query_year = str(query_year)
         try:
             self._click_button(self._page, "xpath=" + "//div[@id='tab-first']")
             time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
@@ -1962,7 +2296,13 @@ class DataFetcher:
                 span = self._page.query_selector(f"xpath=//span[text()='{datetime.now().year - 1}']")
                 if span:
                     span.click()
+                    query_year = _grid_query_year(previous_year_selected=True)
                     time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
+
+            # Record the year actually selected by this monthly page.  This
+            # is intentionally separate from the annual-page year.
+            self._last_grid_month_query_year = str(query_year)
+            self._last_grid_query_year = str(query_year)
 
             # 从实际 DOM 提取月度表格：.el-table.posiquery 内的 tbody 行
             rows = self._page.query_selector_all(
@@ -1984,10 +2324,10 @@ class DataFetcher:
                     # 用电量可能包含 "MAX" 标记（cells[1] 内可能有嵌套 span）
                     usage_val = re.sub(r'[^\d.]', '', usage_text)
                     charge_val = re.sub(r'[^\d.]', '', charge_text)
-                    if usage_val and charge_val:
-                        month.append(date_text)
-                        usage.append(usage_val)
-                        charge.append(charge_val)
+                    if date_text and (usage_val or charge_val):
+                        month.append(_normalize_grid_month(date_text, query_year))
+                        usage.append(usage_val or None)
+                        charge.append(charge_val or None)
                 except Exception:
                     continue
 
@@ -2172,13 +2512,15 @@ class DataFetcher:
 
             # 写入月度用电量（DOM 方式）
             if month:
-                cur_year = str(datetime.now().year)
                 for i in range(len(month)):
                     try:
-                        # 将 "1月1日-1月31日" 格式转为 "2026-01"
+                        # Normalize both Vue (YYYY-MM) and legacy DOM (1月...) labels.
                         m_text = month[i]
-                        m_num = re.search(r'(\d+)月', m_text)
-                        m_formatted = f"{cur_year}-{int(m_num.group(1)):02d}" if m_num else m_text
+                        m_formatted = _normalize_grid_month(
+                            m_text,
+                            (tou_data or {}).get("year")
+                            or getattr(self, "_last_grid_month_query_year", None),
+                        )
                         self.db.insert_monthly_data({
                             "month": m_formatted,
                             "total_usage": float(month_usage[i]) if month_usage[i] else None,
@@ -2217,7 +2559,11 @@ class DataFetcher:
                     logging.warning(f"[{user_id}] 账单分时月度写入失败: {e}")
 
             # 写入年度用电量
-            year = str(datetime.now().year)
+            year = str(
+                (tou_data or {}).get("year")
+                or getattr(self, "_last_grid_yearly_query_year", None)
+                or datetime.now().year
+            )
             if yearly_usage is not None or yearly_charge is not None:
                 try:
                     year_data = {"year": year, "user_name": user_name}
@@ -2231,7 +2577,10 @@ class DataFetcher:
                     logging.warning(f"[{user_id}] 年度用电量写入失败: {e}")
 
             # 从 Vue state 获取分时年度汇总
-            if tou_data and tou_data.get("year"):
+            if tou_data and tou_data.get("year") and (
+                tou_data.get("yearly_usage") is not None
+                or tou_data.get("yearly_charge") is not None
+            ):
                 try:
                     self.db.insert_yearly_data({
                         "year": tou_data["year"],
