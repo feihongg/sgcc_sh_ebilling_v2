@@ -196,6 +196,16 @@ docker compose run --rm sgcc_sh_ebilling_v2 \
 - 上海燃气/威立雅失败而国网正常：分别检查对应账号、户号列表和上游接口；不要把空值
   当作本期账单。真实账号、Cookie、验证码截图和日志不要上传 GitHub。
 
+## 贡献者与致谢
+
+感谢以下开发者及其项目对本仓库的贡献和支持：
+
+- [ARC-MX](https://github.com/ARC-MX)：国家电网项目 [sgcc_electricity_new](https://github.com/ARC-MX/sgcc_electricity_new) 的作者。
+- [xudingjun3131](https://github.com/xudingjun3131)：在国家电网项目基础上增加上海燃气和浦东威立雅数据。
+- [86dvin](https://github.com/86dvin)：通过[原项目 PR #2](https://github.com/xudingjun3131/sgcc_shgas_veolia/pull/2) 提供架构更新和数据源移植。
+- [sunflyonbed](https://github.com/sunflyonbed)：上海供水 Home Assistant 集成 [ha-sh-water](https://github.com/sunflyonbed/ha-sh-water) 的作者；本仓库通过子模块和安装说明引用该独立项目。
+- [feihongg](https://github.com/feihongg)：维护本 V2 复刻版并进行后续修复。
+
 ## 来源和许可
 
 - 原始项目：[xudingjun3131/sgcc_shgas_veolia](https://github.com/xudingjun3131/sgcc_shgas_veolia)。
